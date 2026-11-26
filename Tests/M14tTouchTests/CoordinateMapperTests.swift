@@ -706,11 +706,12 @@ final class CursorAutoReturnTests: XCTestCase {
     }
 }
 
-final class PermissionIsolationTests: XCTestCase {
+final class InProcessDriverArchitectureTests: XCTestCase {
 
-    /// Guards against regression where M14tTouchApp directly calls AXIsProcessTrusted() or IOHIDCheckAccess(),
-    /// which causes macOS TCC to register and prompt M14tTouch.app instead of the m14ttouch binary.
-    func testSettingsAppNeverCallsAXIsProcessTrustedDirectly() throws {
+    /// Verifies that M14tTouchApp runs HIDTouchDriver in-process, checks TCC permissions directly
+    /// on the app bundle (so macOS displays M14tTouch with its app icon), and uses SMAppService
+    /// for login item management instead of installing an external LaunchAgent binary.
+    func testSettingsAppRunsDriverInProcessAndUsesNativeTCC() throws {
         let repoRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
@@ -723,22 +724,25 @@ final class PermissionIsolationTests: XCTestCase {
             .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
             .joined(separator: "\n")
 
-        XCTAssertFalse(
-            codeLines.contains("import ApplicationServices"),
-            "M14tTouchApp must never import ApplicationServices or check TCC on the GUI app process."
-        )
-        XCTAssertFalse(
-            codeLines.contains("AXIsProcessTrusted"),
-            "M14tTouchApp must never call AXIsProcessTrusted* directly; use LaunchAgentManager.probeBinaryPermissions."
-        )
-        XCTAssertFalse(
-            codeLines.contains("IOHIDCheckAccess") || codeLines.contains("IOHIDRequestAccess"),
-            "M14tTouchApp must never call IOHIDCheckAccess/IOHIDRequestAccess directly; use LaunchAgentManager.probeBinaryPermissions."
+        XCTAssertTrue(
+            codeLines.contains("HIDTouchDriver("),
+            "SettingsModel must instantiate HIDTouchDriver in-process."
         )
         XCTAssertTrue(
-            codeLines.contains("LaunchAgentManager.probeBinaryPermissions") ||
-            codeLines.contains("LaunchAgentManager.probeBinaryAccessibility"),
-            "SettingsModel.refreshPermissions must validate the m14ttouch binary via LaunchAgentManager.probeBinaryPermissions."
+            codeLines.contains("AXIsProcessTrusted"),
+            "SettingsModel must check Accessibility TCC directly on M14tTouch.app."
+        )
+        XCTAssertTrue(
+            codeLines.contains("IOHIDCheckAccess") && codeLines.contains("IOHIDRequestAccess"),
+            "SettingsModel must check and request Input Monitoring TCC directly on M14tTouch.app."
+        )
+        XCTAssertTrue(
+            codeLines.contains("SMAppService.mainApp"),
+            "SettingsModel must use SMAppService.mainApp for Run at Login."
+        )
+        XCTAssertFalse(
+            codeLines.contains("LaunchAgentManager.install("),
+            "SettingsModel must not install a LaunchAgent for an external m14ttouch binary."
         )
     }
 }

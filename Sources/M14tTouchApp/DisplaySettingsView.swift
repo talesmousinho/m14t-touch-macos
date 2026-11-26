@@ -1,5 +1,5 @@
-import SwiftUI
 import M14tTouchCore
+import SwiftUI
 
 public struct DisplaySettingsView: View {
     @EnvironmentObject private var model: SettingsModel
@@ -8,35 +8,34 @@ public struct DisplaySettingsView: View {
 
     public var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                DisplayTargetCard(
-                    autoDetect: $model.preferences.autoDetectM14tDisplay,
-                    displayIndex: $model.preferences.displayIndex,
-                    displays: model.displays,
-                    isM14tConnected: model.isM14tConnected,
-                    isRefreshing: model.isRefreshingDisplays,
-                    onRefresh: model.refreshDisplays
-                )
+            GlassGroup(spacing: 16) {
+                VStack(alignment: .leading, spacing: 16) {
+                    DisplayTargetCard(
+                        autoDetect: $model.preferences.autoDetectM14tDisplay,
+                        displayIndex: $model.preferences.displayIndex,
+                        displays: model.displays,
+                        isM14tConnected: model.isM14tConnected,
+                        isRefreshing: model.isRefreshingDisplays,
+                        onRefresh: model.refreshDisplays
+                    )
 
-                CursorReturnCard(
-                    returnCursorToMainDisplay: $model.preferences.returnCursorToMainDisplay
-                )
+                    ResolutionPresetCard(
+                        preset: $model.preferences.displayResolutionPreset,
+                        onApply: model.applyDisplayResolution
+                    )
 
-                ResolutionPresetCard(
-                    preset: $model.preferences.displayResolutionPreset,
-                    onApply: model.applyDisplayResolution
-                )
+                    CursorReturnCard(
+                        returnCursorToMainDisplay: $model.preferences.returnCursorToMainDisplay
+                    )
 
-                AxesOrientationCard(
-                    invertX: $model.preferences.invertX,
-                    invertY: $model.preferences.invertY
-                )
+                    AxesOrientationCard(
+                        invertX: $model.preferences.invertX,
+                        invertY: $model.preferences.invertY
+                    )
+                }
             }
-            .padding(.horizontal, 24)
-            .padding(.top, 16)
-            .padding(.bottom, 24)
+            .padding(24)
         }
-        .scrollContentBackground(.hidden)
     }
 }
 
@@ -51,53 +50,53 @@ private struct DisplayTargetCard: View {
     let onRefresh: () -> Void
 
     var body: some View {
-        GlassCard(padding: 20) {
-            VStack(alignment: .leading, spacing: 16) {
+        GlassCard {
+            VStack(alignment: .leading, spacing: 14) {
                 GlassSectionHeader(
-                    title: "Display Mapping Target",
-                    subtitle: "Directs touch and stylus digitizer coordinate mapping to the correct display surface",
+                    title: "Target Display Mapping",
+                    subtitle: "Routes M14t digitizer coordinates to the matching macOS display surface",
                     icon: "display",
                     iconColor: .blue
                 )
 
                 Divider()
-                    .opacity(0.3)
 
-                VStack(spacing: 12) {
-                    SettingRow(
-                        icon: "lock.display",
-                        iconColor: .blue,
-                        title: "Automatically lock to ThinkVision M14t",
-                        subtitle: "Binds to M14t EDID across reconnects and multi-monitor changes"
-                    ) {
-                        Toggle("", isOn: $autoDetect)
-                            .toggleStyle(.switch)
-                            .labelsHidden()
-                    }
+                SettingRow(
+                    icon: "lock.display",
+                    iconColor: .blue,
+                    title: "Automatically lock to ThinkVision M14t",
+                    subtitle: "Matches the M14t hardware EDID across hotplugs and multi-monitor layout changes"
+                ) {
+                    Toggle("Auto-lock to M14t", isOn: $autoDetect)
+                        .labelsHidden()
+                }
 
-                    Divider()
-                        .opacity(0.2)
+                Divider()
 
-                    SettingRow(
-                        icon: "display.and.arrow.down",
-                        iconColor: .indigo,
-                        title: "Fallback Target Display",
-                        subtitle: "Used if M14t monitor EDID is not actively detected"
-                    ) {
-                        HStack(spacing: 8) {
-                            Picker("Target Display", selection: $displayIndex) {
-                                ForEach(displays, id: \.index) { display in
-                                    Text(displayTitle(display)).tag(display.index)
-                                }
+                SettingRow(
+                    icon: "display.and.arrow.down",
+                    iconColor: .indigo,
+                    title: "Fallback Display",
+                    subtitle: "Used only when the M14t EDID is not detected"
+                ) {
+                    HStack(spacing: 8) {
+                        Picker("Target Display", selection: $displayIndex) {
+                            ForEach(displays, id: \.index) { display in
+                                Text(displayTitle(display)).tag(display.index)
                             }
-                            .labelsHidden()
-                            .disabled(autoDetect && isM14tConnected)
-
-                            GlassActionButton(isProminent: false, action: onRefresh) {
-                                Label("Refresh", systemImage: "arrow.clockwise")
-                            }
-                            .disabled(isRefreshing)
                         }
+                        .labelsHidden()
+                        .disabled(autoDetect && isM14tConnected)
+
+                        GlassActionButton(isProminent: false, action: onRefresh) {
+                            SpinningRefreshIcon(
+                                systemName: "arrow.clockwise",
+                                size: 12,
+                                isRefreshing: isRefreshing
+                            )
+                        }
+                        .disabled(isRefreshing)
+                        .help("Refresh display list")
                     }
                 }
             }
@@ -108,42 +107,9 @@ private struct DisplayTargetCard: View {
         var tags: [String] = []
         if display.isM14t { tags.append("M14t") }
         if display.isHiDPI { tags.append("2x HiDPI") }
-        if display.isMain { tags.append("main") }
+        if display.isMain { tags.append("Main") }
         let suffix = tags.isEmpty ? "" : " (\(tags.joined(separator: ", ")))"
         return "[\(display.index)] \(display.name) — \(Int(display.bounds.width))×\(Int(display.bounds.height))\(suffix)"
-    }
-}
-
-// MARK: - Cursor Auto-Return Card
-
-private struct CursorReturnCard: View {
-    @Binding var returnCursorToMainDisplay: Bool
-
-    var body: some View {
-        GlassCard(padding: 20) {
-            VStack(alignment: .leading, spacing: 16) {
-                GlassSectionHeader(
-                    title: "Multi-Screen Cursor Navigation",
-                    subtitle: "Automatically return mouse pointer to main display after touching the external screen",
-                    icon: "cursorarrow.motionlines",
-                    iconColor: .teal
-                )
-
-                Divider()
-                    .opacity(0.3)
-
-                SettingRow(
-                    icon: "arrow.uturn.backward.circle.fill",
-                    iconColor: .teal,
-                    title: "Auto-Return Pointer to Main Display",
-                    subtitle: "Snaps pointer back to main screen as soon as trackpad or mouse is used after touch"
-                ) {
-                    Toggle("", isOn: $returnCursorToMainDisplay)
-                        .toggleStyle(.switch)
-                        .labelsHidden()
-                }
-            }
-        }
     }
 }
 
@@ -154,93 +120,114 @@ private struct ResolutionPresetCard: View {
     let onApply: () -> Void
 
     var body: some View {
-        GlassCard(padding: 20) {
-            VStack(alignment: .leading, spacing: 16) {
-                HStack {
+        GlassCard {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(alignment: .center, spacing: 10) {
                     GlassSectionHeader(
-                        title: "M14t HiDPI Scaling & Refresh Rate",
-                        subtitle: "Configure crisp 2x Retina rendering and optimal 75Hz refresh rate for the 14-inch panel",
+                        title: "HiDPI Scaling & Refresh Rate",
+                        subtitle: "Unlocks crisp 2x Retina rendering and 75Hz refresh rate on the 14-inch panel",
                         icon: "sparkles.rectangle.stack.fill",
                         iconColor: .purple
                     )
 
-                    Spacer()
-
                     GlassActionButton(isProminent: true, tint: .purple, action: onApply) {
-                        Label("Apply Resolution Now", systemImage: "bolt.fill")
+                        Label("Re-Apply", systemImage: "bolt.fill")
                     }
-                    .controlSize(.regular)
                 }
 
                 Divider()
-                    .opacity(0.3)
 
-                VStack(alignment: .leading, spacing: 14) {
-                    SettingRow(
-                        icon: "aspectratio.fill",
-                        iconColor: .purple,
-                        title: "Active Resolution Preset",
-                        subtitle: "Controls Retina scaling buffer and display refresh rate"
-                    ) {
-                        Picker("M14t Resolution", selection: $preset) {
-                            ForEach(DisplayResolutionPreset.selectablePresets, id: \.self) { p in
-                                Text(p.label).tag(p)
-                            }
+                SettingRow(
+                    icon: "aspectratio.fill",
+                    iconColor: .purple,
+                    title: "Resolution Preset",
+                    subtitle: "Selects Retina backing framebuffer and refresh rate automatically"
+                ) {
+                    Picker("Resolution Preset", selection: $preset) {
+                        ForEach(DisplayResolutionPreset.selectablePresets, id: \.self) { option in
+                            Text(option.label).tag(option)
                         }
-                        .labelsHidden()
                     }
+                    .labelsHidden()
+                }
 
-                    VStack(alignment: .leading, spacing: 8) {
-                        PresetTipRow(
-                            title: "1920×1080 @ 75Hz (2x Retina 4K)",
-                            tag: "Recommended",
-                            description: "True 75Hz high-refresh rate combined with 4K Retina downsampling. Silky smooth stylus inking."
-                        )
-                        PresetTipRow(
-                            title: "1600×900 @ 60Hz (2x Retina QHD+)",
-                            tag: "Balanced",
-                            description: "Optimal balance between UI touch targets and screen workspace for the 14\" display size."
-                        )
-                        PresetTipRow(
-                            title: "1344×756 @ 60Hz (2x Retina 2.6K)",
-                            tag: "Large Touch Targets",
-                            description: "Generous sizing for comfortable finger tapping and tablet navigation."
-                        )
-                    }
-                    .padding(12)
-                    .background(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(Color.purple.opacity(0.06))
+                Divider()
+
+                VStack(alignment: .leading, spacing: 8) {
+                    PresetRecommendationRow(
+                        title: "1920×1080 @ 75Hz (2x Retina 4K)",
+                        badge: "Recommended",
+                        detail: "75Hz refresh rate with 4K Retina downsampling for crisp text and low-latency pen inking."
+                    )
+                    PresetRecommendationRow(
+                        title: "1600×900 @ 60Hz (2x Retina QHD+)",
+                        badge: "Balanced",
+                        detail: "Comfortable UI scaling and workspace density on a 14-inch screen."
+                    )
+                    PresetRecommendationRow(
+                        title: "1344×756 @ 60Hz (2x Retina 2.6K)",
+                        badge: "Larger Touch Targets",
+                        detail: "Generous hit targets optimized for finger tapping."
                     )
                 }
+                .padding(.top, 2)
             }
         }
     }
 }
 
-// MARK: - Preset Tip Row
-
-private struct PresetTipRow: View {
+private struct PresetRecommendationRow: View {
     let title: String
-    let tag: String
-    let description: String
+    let badge: String
+    let detail: String
 
     var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            Circle()
-                .fill(Color.purple.opacity(0.5))
-                .frame(width: 6, height: 6)
-                .padding(.top, 6)
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: "sparkle")
+                .font(.caption2)
+                .foregroundStyle(.purple)
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(title)
-                        .font(.system(.caption, design: .monospaced, weight: .bold))
-                    GlassBadge(text: tag, color: .purple)
+                        .font(.caption.weight(.semibold))
+                        .monospacedDigit()
+                    GlassBadge(text: badge, color: .purple)
                 }
-                Text(description)
-                    .font(.system(.caption, design: .default))
-                    .foregroundStyle(Color.primary.opacity(0.75))
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+// MARK: - Cursor Return Card
+
+private struct CursorReturnCard: View {
+    @Binding var returnCursorToMainDisplay: Bool
+
+    var body: some View {
+        GlassCard {
+            VStack(alignment: .leading, spacing: 14) {
+                GlassSectionHeader(
+                    title: "Multi-Display Pointer Behavior",
+                    subtitle: "Keep your mouse pointer on your primary Mac screen after tapping the M14t",
+                    icon: "cursorarrow.motionlines",
+                    iconColor: .teal
+                )
+
+                Divider()
+
+                SettingRow(
+                    icon: "arrow.uturn.backward.circle.fill",
+                    iconColor: .teal,
+                    title: "Auto-Return Pointer to Main Display",
+                    subtitle: "Warps the cursor back to your main screen as soon as you move your mouse or trackpad"
+                ) {
+                    Toggle("Auto-Return Pointer", isOn: $returnCursorToMainDisplay)
+                        .labelsHidden()
+                }
             }
         }
     }
@@ -253,43 +240,37 @@ private struct AxesOrientationCard: View {
     @Binding var invertY: Bool
 
     var body: some View {
-        GlassCard(padding: 20) {
+        GlassCard {
             VStack(alignment: .leading, spacing: 14) {
                 GlassSectionHeader(
-                    title: "Orientation & Coordinate Inversion",
-                    subtitle: "Adjust coordinate mapping when the display is physically rotated or placed upside-down",
+                    title: "Axis Orientation",
+                    subtitle: "Mirror touch coordinates for inverted physical setups",
                     icon: "arrow.triangle.swap",
-                    iconColor: .teal
+                    iconColor: .cyan
                 )
 
                 Divider()
-                    .opacity(0.3)
 
-                VStack(spacing: 12) {
-                    SettingRow(
-                        icon: "arrow.left.and.right.square.fill",
-                        iconColor: .teal,
-                        title: "Invert Horizontal X Axis",
-                        subtitle: "Mirrors horizontal touch coordinates from right to left"
-                    ) {
-                        Toggle("", isOn: $invertX)
-                            .toggleStyle(.switch)
-                            .labelsHidden()
-                    }
+                SettingRow(
+                    icon: "arrow.left.and.right.square.fill",
+                    iconColor: .teal,
+                    title: "Invert Horizontal X Axis",
+                    subtitle: "Mirrors touch and stylus coordinates left-to-right"
+                ) {
+                    Toggle("Invert X Axis", isOn: $invertX)
+                        .labelsHidden()
+                }
 
-                    Divider()
-                        .opacity(0.2)
+                Divider()
 
-                    SettingRow(
-                        icon: "arrow.up.and.down.square.fill",
-                        iconColor: .cyan,
-                        title: "Invert Vertical Y Axis",
-                        subtitle: "Mirrors vertical touch coordinates from bottom to top"
-                    ) {
-                        Toggle("", isOn: $invertY)
-                            .toggleStyle(.switch)
-                            .labelsHidden()
-                    }
+                SettingRow(
+                    icon: "arrow.up.and.down.square.fill",
+                    iconColor: .cyan,
+                    title: "Invert Vertical Y Axis",
+                    subtitle: "Mirrors touch and stylus coordinates top-to-bottom"
+                ) {
+                    Toggle("Invert Y Axis", isOn: $invertY)
+                        .labelsHidden()
                 }
             }
         }

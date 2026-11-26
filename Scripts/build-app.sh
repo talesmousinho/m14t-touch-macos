@@ -11,20 +11,17 @@ CONTENTS="$APP/Contents"
 MACOS="$CONTENTS/MacOS"
 RESOURCES="$CONTENTS/Resources"
 APP_EXECUTABLE="$MACOS/M14tTouch"
-HELPER_EXECUTABLE="$RESOURCES/m14ttouch"
 APP_ID="${APP_ID:-com.talesfonseca.M14tTouch}"
 APP_VERSION="${APP_VERSION:-2.1.0}"
 APP_BUILD="${APP_BUILD:-210}"
 
 swift build -c "$CONFIGURATION" --product M14tTouchApp
-swift build -c "$CONFIGURATION" --product m14ttouch
 
 rm -rf "$APP"
 mkdir -p "$MACOS" "$RESOURCES"
 
 cp "$BUILD_DIR/M14tTouchApp" "$APP_EXECUTABLE"
-cp "$BUILD_DIR/m14ttouch" "$HELPER_EXECUTABLE"
-chmod +x "$APP_EXECUTABLE" "$HELPER_EXECUTABLE"
+chmod +x "$APP_EXECUTABLE"
 
 if [[ -f "$ROOT/Assets/M14tTouch.icns" ]]; then
     cp "$ROOT/Assets/M14tTouch.icns" "$RESOURCES/M14tTouch.icns"
@@ -74,10 +71,8 @@ PLIST
 plutil -lint "$CONTENTS/Info.plist" >/dev/null
 
 if [[ -n "${DEVELOPER_ID_APP:-}" ]]; then
-    codesign --force --options runtime --timestamp --sign "$DEVELOPER_ID_APP" "$HELPER_EXECUTABLE"
     codesign --force --options runtime --timestamp --sign "$DEVELOPER_ID_APP" "$APP"
 else
-    codesign --force --sign - --identifier "com.talesfonseca.m14ttouch" "$HELPER_EXECUTABLE" >/dev/null
     codesign --force --sign - "$APP" >/dev/null
 fi
 

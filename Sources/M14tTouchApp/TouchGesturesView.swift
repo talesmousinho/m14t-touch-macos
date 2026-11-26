@@ -1,5 +1,5 @@
-import SwiftUI
 import M14tTouchCore
+import SwiftUI
 
 public struct TouchGesturesView: View {
     @EnvironmentObject private var model: SettingsModel
@@ -8,178 +8,216 @@ public struct TouchGesturesView: View {
 
     public var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                OneFingerTabletCard(
-                    mode: $model.preferences.oneFingerMode,
-                    tapToClick: $model.preferences.tapToClick,
-                    longPressRightClick: $model.preferences.longPressRightClick,
-                    dragThreshold: $model.preferences.dragThreshold
-                )
+            GlassGroup(spacing: 16) {
+                VStack(alignment: .leading, spacing: 16) {
+                    OneFingerModePickerSection(
+                        mode: $model.preferences.oneFingerMode
+                    )
 
-                TwoFingerTrackpadCard(
-                    twoFingerRightClick: $model.preferences.twoFingerRightClick,
-                    twoFingerScroll: $model.preferences.twoFingerScroll,
-                    naturalScrolling: $model.preferences.naturalScrolling,
-                    pinchToZoom: $model.preferences.pinchToZoom
-                )
+                    OneFingerBehaviorCard(
+                        tapToClick: $model.preferences.tapToClick,
+                        longPressRightClick: $model.preferences.longPressRightClick,
+                        longPressDuration: $model.preferences.longPressDuration,
+                        dragThreshold: $model.preferences.dragThreshold
+                    )
 
-                ThreeFingerSpacesCard(
-                    threeFingerSwipes: $model.preferences.threeFingerSwipes,
-                    naturalSpacesSwipe: $model.preferences.naturalSpacesSwipe
-                )
+                    TwoFingerTrackpadCard(
+                        twoFingerRightClick: $model.preferences.twoFingerRightClick,
+                        twoFingerScroll: $model.preferences.twoFingerScroll,
+                        naturalScrolling: $model.preferences.naturalScrolling,
+                        scrollSensitivity: $model.preferences.scrollSensitivity,
+                        pinchToZoom: $model.preferences.pinchToZoom
+                    )
 
-                DiagnosticsCard(
-                    debugMode: $model.preferences.debugMode
-                )
-            }
-            .padding(.horizontal, 24)
-            .padding(.top, 16)
-            .padding(.bottom, 24)
-        }
-        .scrollContentBackground(.hidden)
-    }
-}
+                    ThreeFingerSpacesCard(
+                        threeFingerSwipes: $model.preferences.threeFingerSwipes,
+                        naturalSpacesSwipe: $model.preferences.naturalSpacesSwipe
+                    )
 
-// MARK: - 1-Finger Tablet Card
-
-private struct OneFingerTabletCard: View {
-    @Binding var mode: OneFingerMode
-    @Binding var tapToClick: Bool
-    @Binding var longPressRightClick: Bool
-    @Binding var dragThreshold: Double
-
-    var body: some View {
-        GlassCard(padding: 20) {
-            VStack(alignment: .leading, spacing: 16) {
-                GlassSectionHeader(
-                    title: "1-Finger Tablet Experience",
-                    subtitle: "Choose between standard desktop mouse selection or iPadOS-style direct touch scrolling",
-                    icon: "hand.point.up.left.fill",
-                    iconColor: .blue
-                )
-
-                Divider()
-                    .opacity(0.3)
-
-                VStack(alignment: .leading, spacing: 14) {
-                    HStack(spacing: 12) {
-                        TabletModeSelectionButton(
-                            mode: .selectAndDrag,
-                            currentMode: mode,
-                            title: "Desktop Select & Drag",
-                            subtitle: "Direct mouse dragging: selects text, moves windows, drags sliders",
-                            icon: "cursorarrow.and.square.on.square.dashed",
-                            gradient: LinearGradient(colors: [Color.blue, Color.indigo], startPoint: .topLeading, endPoint: .bottomTrailing),
-                            onSelect: { mode = .selectAndDrag }
-                        )
-
-                        TabletModeSelectionButton(
-                            mode: .scrollAndHoldToSelect,
-                            currentMode: mode,
-                            title: "iPadOS Smooth Scroll",
-                            subtitle: "1 finger scrolls web & apps; brief hold (~240ms) then drag selects text",
-                            icon: "hand.draw.fill",
-                            gradient: LinearGradient(colors: [Color.cyan, Color.blue], startPoint: .topLeading, endPoint: .bottomTrailing),
-                            onSelect: { mode = .scrollAndHoldToSelect }
-                        )
-                    }
-
-                    Divider()
-                        .opacity(0.2)
-
-                    VStack(spacing: 12) {
-                        SettingRow(
-                            icon: "hand.tap.fill",
-                            iconColor: AppColor.statusSuccess,
-                            title: "Tap to Click",
-                            subtitle: "Single-tap clicks, double-tap selects word, triple-tap selects paragraph"
-                        ) {
-                            Toggle("", isOn: $tapToClick)
-                                .toggleStyle(.switch)
-                                .labelsHidden()
-                        }
-
-                        Divider()
-                            .opacity(0.2)
-
-                        SettingRow(
-                            icon: "clock.arrow.circlepath",
-                            iconColor: .orange,
-                            title: "Long-Press for Right-Click",
-                            subtitle: "Stationary 0.5s finger hold summons context menu at touch position"
-                        ) {
-                            Toggle("", isOn: $longPressRightClick)
-                                .toggleStyle(.switch)
-                                .labelsHidden()
-                        }
-
-                        Divider()
-                            .opacity(0.2)
-
-                        SettingRow(
-                            icon: "waveform.path.badge.plus",
-                            iconColor: .blue,
-                            title: "Drag Jitter Suppression",
-                            subtitle: "Filters natural finger micro-tremor when tapping buttons (\(String(format: "%.1f", dragThreshold)) px)"
-                        ) {
-                            Slider(value: $dragThreshold, in: 1.5...12.0, step: 0.5)
-                                .frame(width: 140)
-                                .tint(.blue)
-                        }
-                    }
+                    DiagnosticsCard(
+                        debugMode: $model.preferences.debugMode
+                    )
                 }
             }
+            .padding(24)
         }
     }
 }
 
-// MARK: - Tablet Mode Selection Button
+// MARK: - Interactive Liquid Glass 1-Finger Mode Selector
 
-private struct TabletModeSelectionButton: View {
-    let mode: OneFingerMode
-    let currentMode: OneFingerMode
+private struct OneFingerModePickerSection: View {
+    @Binding var mode: OneFingerMode
+    @Namespace private var modeSelectionNamespace
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Single-Finger Touch Mode")
+                .font(.headline)
+                .padding(.horizontal, 4)
+
+            GlassGroup(spacing: 12) {
+                HStack(spacing: 12) {
+                    ModeOptionTile(
+                        title: "Desktop Select & Drag",
+                        subtitle: "1 finger drags windows, sliders, and text selections; 2 fingers scroll.",
+                        icon: "cursorarrow.and.square.on.square.dashed",
+                        gradient: LinearGradient(colors: [.blue, .indigo], startPoint: .topLeading, endPoint: .bottomTrailing),
+                        isSelected: mode == .selectAndDrag,
+                        namespace: modeSelectionNamespace,
+                        onSelect: selectDesktopDrag
+                    )
+
+                    ModeOptionTile(
+                        title: "iPadOS Direct Scroll",
+                        subtitle: "1 finger scrolls content immediately; hold briefly (~240 ms) then drag to select.",
+                        icon: "hand.draw.fill",
+                        gradient: LinearGradient(colors: [.cyan, .blue], startPoint: .topLeading, endPoint: .bottomTrailing),
+                        isSelected: mode == .scrollAndHoldToSelect,
+                        namespace: modeSelectionNamespace,
+                        onSelect: selectDirectScroll
+                    )
+                }
+            }
+            .animation(.smooth(duration: 0.28), value: mode)
+        }
+    }
+
+    private func selectDesktopDrag() {
+        withAnimation(.smooth(duration: 0.28)) {
+            mode = .selectAndDrag
+        }
+    }
+
+    private func selectDirectScroll() {
+        withAnimation(.smooth(duration: 0.28)) {
+            mode = .scrollAndHoldToSelect
+        }
+    }
+}
+
+private struct ModeOptionTile: View {
     let title: String
     let subtitle: String
     let icon: String
     let gradient: LinearGradient
+    let isSelected: Bool
+    let namespace: Namespace.ID
     let onSelect: () -> Void
 
-    private var isSelected: Bool { mode == currentMode }
-
     var body: some View {
-        Button(action: onSelect) {
+        SelectableGlassTile(isSelected: isSelected, tint: .accentColor, action: onSelect) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     IconSquircle(icon: icon, gradient: gradient, size: 30)
-                    Spacer()
-                    if isSelected {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.system(size: 18))
-                            .foregroundStyle(Color.blue)
-                    }
+                    Spacer(minLength: 8)
+                    SelectionCheckmark(isSelected: isSelected, namespace: namespace)
                 }
 
                 Text(title)
-                    .font(.system(.subheadline, design: .rounded, weight: .bold))
+                    .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.primary)
 
                 Text(subtitle)
-                    .font(.system(.caption, design: .default))
-                    .foregroundStyle(Color.primary.opacity(0.75))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(14)
-            .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(isSelected ? Color.blue.opacity(0.12) : Color.primary.opacity(0.04))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(isSelected ? Color.blue : Color.white.opacity(0.12), lineWidth: isSelected ? 1.5 : 0.8)
-            )
         }
-        .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
+    }
+}
+
+private struct SelectionCheckmark: View {
+    let isSelected: Bool
+    let namespace: Namespace.ID
+
+    var body: some View {
+        Group {
+            if isSelected {
+                if #available(macOS 26, *) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(Color.accentColor)
+                        .glassEffect(.regular.tint(.accentColor.opacity(0.25)), in: .circle)
+                        .glassEffectID("active-mode-check", in: namespace)
+                } else {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(Color.accentColor)
+                        .matchedGeometryEffect(id: "active-mode-check", in: namespace)
+                }
+            } else {
+                Image(systemName: "circle")
+                    .font(.title3)
+                    .foregroundStyle(.tertiary)
+            }
+        }
+    }
+}
+
+// MARK: - 1-Finger Tap & Press Behavior Card
+
+private struct OneFingerBehaviorCard: View {
+    @Binding var tapToClick: Bool
+    @Binding var longPressRightClick: Bool
+    @Binding var longPressDuration: Double
+    @Binding var dragThreshold: Double
+
+    var body: some View {
+        GlassCard {
+            VStack(alignment: .leading, spacing: 14) {
+                GlassSectionHeader(
+                    title: "Single-Finger Tap & Hold",
+                    subtitle: "Configure tap clicking, stationary context menus, and micro-tremor filtering",
+                    icon: "hand.tap.fill",
+                    iconColor: .blue
+                )
+
+                Divider()
+
+                SettingRow(
+                    icon: "hand.point.up.left.fill",
+                    iconColor: AppColor.statusSuccess,
+                    title: "Tap to Click",
+                    subtitle: "Single-tap clicks, double-tap selects words, triple-tap selects paragraphs"
+                ) {
+                    Toggle("Tap to Click", isOn: $tapToClick)
+                        .labelsHidden()
+                }
+
+                Divider()
+
+                SettingRow(
+                    icon: "clock.arrow.circlepath",
+                    iconColor: .orange,
+                    title: "Long-Press for Secondary Click",
+                    subtitle: "Holding one finger still opens the right-click context menu (\(String(format: "%.2f", longPressDuration)) s)"
+                ) {
+                    HStack(spacing: 12) {
+                        if longPressRightClick {
+                            Slider(value: $longPressDuration, in: 0.25...0.90, step: 0.05)
+                                .frame(width: 110)
+                        }
+                        Toggle("Long-Press Secondary Click", isOn: $longPressRightClick)
+                            .labelsHidden()
+                    }
+                }
+
+                Divider()
+
+                SettingRow(
+                    icon: "waveform.path.badge.plus",
+                    iconColor: .blue,
+                    title: "Tap Jitter Threshold",
+                    subtitle: "Suppresses natural fingertip movement before starting a drag (\(String(format: "%.1f", dragThreshold)) pt)"
+                ) {
+                    Slider(value: $dragThreshold, in: 1.5...12.0, step: 0.5)
+                        .frame(width: 140)
+                }
+            }
+        }
     }
 }
 
@@ -189,74 +227,78 @@ private struct TwoFingerTrackpadCard: View {
     @Binding var twoFingerRightClick: Bool
     @Binding var twoFingerScroll: Bool
     @Binding var naturalScrolling: Bool
+    @Binding var scrollSensitivity: Double
     @Binding var pinchToZoom: Bool
 
     var body: some View {
-        GlassCard(padding: 20) {
+        GlassCard {
             VStack(alignment: .leading, spacing: 14) {
                 GlassSectionHeader(
-                    title: "2-Finger MacBook Trackpad Gestures",
-                    subtitle: "Fluid inertial trackpad scroll and gesture gestures identical to Apple Magic Trackpad",
+                    title: "Two-Finger Trackpad Gestures",
+                    subtitle: "Inertial scrolling, secondary tap, and pinch zoom matching Apple Magic Trackpad",
                     icon: "hand.point.up.braille.fill",
                     iconColor: .teal
                 )
 
                 Divider()
-                    .opacity(0.3)
 
-                VStack(spacing: 12) {
-                    SettingRow(
-                        icon: "cursorarrow.rays",
-                        iconColor: .teal,
-                        title: "2-Finger Tap for Right-Click",
-                        subtitle: "Tap two fingers together anywhere to trigger context menu"
-                    ) {
-                        Toggle("", isOn: $twoFingerRightClick)
-                            .toggleStyle(.switch)
-                            .labelsHidden()
-                    }
+                SettingRow(
+                    icon: "cursorarrow.rays",
+                    iconColor: .teal,
+                    title: "Two-Finger Tap for Secondary Click",
+                    subtitle: "Tap two fingers simultaneously to open context menus"
+                ) {
+                    Toggle("Two-Finger Secondary Click", isOn: $twoFingerRightClick)
+                        .labelsHidden()
+                }
 
-                    Divider()
-                        .opacity(0.2)
+                Divider()
 
-                    SettingRow(
-                        icon: "arrow.up.and.down.circle.fill",
-                        iconColor: .blue,
-                        title: "2-Finger Smooth Inertial Scroll",
-                        subtitle: "Sub-pixel fluid trackpad panning across web pages and documents"
-                    ) {
-                        Toggle("", isOn: $twoFingerScroll)
-                            .toggleStyle(.switch)
-                            .labelsHidden()
-                    }
+                SettingRow(
+                    icon: "arrow.up.and.down.circle.fill",
+                    iconColor: .blue,
+                    title: "Two-Finger Inertial Scroll",
+                    subtitle: "Smooth momentum scrolling across documents and web pages"
+                ) {
+                    Toggle("Two-Finger Scroll", isOn: $twoFingerScroll)
+                        .labelsHidden()
+                }
 
-                    Divider()
-                        .opacity(0.2)
+                Divider()
 
-                    SettingRow(
-                        icon: "arrow.triangle.swap",
-                        iconColor: AppColor.statusSuccess,
-                        title: "Natural Scrolling Direction",
-                        subtitle: "Content moves in the same direction as fingers (macOS default)"
-                    ) {
-                        Toggle("", isOn: $naturalScrolling)
-                            .toggleStyle(.switch)
-                            .labelsHidden()
-                    }
+                SettingRow(
+                    icon: "gauge.with.dots.needle.50percent",
+                    iconColor: .cyan,
+                    title: "Scroll Speed",
+                    subtitle: "Multiplier applied to touch scroll gestures (\(String(format: "%.2f×", scrollSensitivity)))"
+                ) {
+                    Slider(value: $scrollSensitivity, in: 0.5...2.5, step: 0.05)
+                        .frame(width: 140)
+                        .disabled(!twoFingerScroll)
+                }
 
-                    Divider()
-                        .opacity(0.2)
+                Divider()
 
-                    SettingRow(
-                        icon: "arrow.up.left.and.down.right.magnifyingglass",
-                        iconColor: .indigo,
-                        title: "2-Finger Pinch to Zoom",
-                        subtitle: "Smooth zooming in Safari, Figma, Preview, Photos, and Maps"
-                    ) {
-                        Toggle("", isOn: $pinchToZoom)
-                            .toggleStyle(.switch)
-                            .labelsHidden()
-                    }
+                SettingRow(
+                    icon: "arrow.triangle.swap",
+                    iconColor: AppColor.statusSuccess,
+                    title: "Natural Scrolling",
+                    subtitle: "Content tracks finger movement direction"
+                ) {
+                    Toggle("Natural Scrolling", isOn: $naturalScrolling)
+                        .labelsHidden()
+                }
+
+                Divider()
+
+                SettingRow(
+                    icon: "arrow.up.left.and.down.right.magnifyingglass",
+                    iconColor: .indigo,
+                    title: "Pinch to Zoom",
+                    subtitle: "Smooth magnification in Safari, Preview, Figma, Maps, and Photos"
+                ) {
+                    Toggle("Pinch to Zoom", isOn: $pinchToZoom)
+                        .labelsHidden()
                 }
             }
         }
@@ -270,43 +312,38 @@ private struct ThreeFingerSpacesCard: View {
     @Binding var naturalSpacesSwipe: Bool
 
     var body: some View {
-        GlassCard(padding: 20) {
+        GlassCard {
             VStack(alignment: .leading, spacing: 14) {
                 GlassSectionHeader(
-                    title: "3 & 4-Finger Desktop & Spaces Gestures",
-                    subtitle: "Quickly navigate macOS Spaces, Mission Control, and App Exposé with full hand swipes",
+                    title: "Multi-Finger System Gestures",
+                    subtitle: "Navigate macOS Spaces, Mission Control, and App Exposé with 3 or 4 fingers",
                     icon: "square.split.3x3.fill",
                     iconColor: .purple
                 )
 
                 Divider()
-                    .opacity(0.3)
 
-                VStack(spacing: 12) {
-                    SettingRow(
-                        icon: "rectangle.split.3x1.fill",
-                        iconColor: .purple,
-                        title: "3 / 4-Finger Multi-Touch Swipes",
-                        subtitle: "Swipe Left/Right for Desktops, Up for Mission Control, Down for Exposé"
-                    ) {
-                        Toggle("", isOn: $threeFingerSwipes)
-                            .toggleStyle(.switch)
-                            .labelsHidden()
-                    }
+                SettingRow(
+                    icon: "rectangle.split.3x1.fill",
+                    iconColor: .purple,
+                    title: "Three & Four-Finger Swipes",
+                    subtitle: "Swipe horizontally to switch Spaces; swipe up for Mission Control and down for App Exposé"
+                ) {
+                    Toggle("Multi-Finger Swipes", isOn: $threeFingerSwipes)
+                        .labelsHidden()
+                }
 
-                    Divider()
-                        .opacity(0.2)
+                Divider()
 
-                    SettingRow(
-                        icon: "arrow.left.and.right.text.vertical",
-                        iconColor: .indigo,
-                        title: "Natural Spaces Swipe Direction",
-                        subtitle: "Swipe follows natural trackpad gesture physics"
-                    ) {
-                        Toggle("", isOn: $naturalSpacesSwipe)
-                            .toggleStyle(.switch)
-                            .labelsHidden()
-                    }
+                SettingRow(
+                    icon: "arrow.left.and.right.text.vertical",
+                    iconColor: .indigo,
+                    title: "Natural Desktop Swipe Direction",
+                    subtitle: "Desktop movement follows finger direction"
+                ) {
+                    Toggle("Natural Spaces Swipe", isOn: $naturalSpacesSwipe)
+                        .labelsHidden()
+                        .disabled(!threeFingerSwipes)
                 }
             }
         }
@@ -319,26 +356,24 @@ private struct DiagnosticsCard: View {
     @Binding var debugMode: Bool
 
     var body: some View {
-        GlassCard(padding: 20) {
+        GlassCard {
             VStack(alignment: .leading, spacing: 14) {
                 GlassSectionHeader(
-                    title: "Diagnostics & Debug Mode",
-                    subtitle: "Prints incoming USB HID packets and gesture state machine transitions to helper.err.log",
+                    title: "Diagnostics",
+                    subtitle: "Inspect raw USB HID reports and gesture state transitions",
                     icon: "terminal.fill",
-                    iconColor: .gray
+                    iconColor: .secondary
                 )
 
                 Divider()
-                    .opacity(0.3)
 
                 SettingRow(
                     icon: "terminal",
                     iconColor: .gray,
                     title: "Verbose HID Debug Logging",
-                    subtitle: "Writes raw USB coordinate reports to ~/Library/Logs/M14tTouch/helper.err.log"
+                    subtitle: "Appends raw digitizer packets to ~/Library/Logs/M14tTouch/driver.log"
                 ) {
-                    Toggle("", isOn: $debugMode)
-                        .toggleStyle(.switch)
+                    Toggle("Verbose HID Debug Logging", isOn: $debugMode)
                         .labelsHidden()
                 }
             }

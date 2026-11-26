@@ -1,151 +1,318 @@
 import AppKit
 import SwiftUI
 
-// MARK: - App Color & Semantic Palette
+// MARK: - Semantic Palette (System Appearance Synced)
 
 public enum AppColor {
-    /// High-contrast Apple Forest/Emerald Green (accessible across dark & light glass)
-    public static let statusSuccess = Color(nsColor: NSColor(name: nil, dynamicProvider: { appearance in
-        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-            ? NSColor(calibratedRed: 0.22, green: 0.82, blue: 0.45, alpha: 1.0)
-            : NSColor(calibratedRed: 0.08, green: 0.52, blue: 0.26, alpha: 1.0)
-    }))
+    /// Semantic status green (adapts automatically to macOS Light, Dark, and Increased Contrast).
+    public static let statusSuccess: Color = .green
 
-    /// High-contrast Apple Amber Warning (accessible across dark & light glass)
-    public static let statusWarning = Color(nsColor: NSColor(name: nil, dynamicProvider: { appearance in
-        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-            ? NSColor(calibratedRed: 1.0, green: 0.65, blue: 0.20, alpha: 1.0)
-            : NSColor(calibratedRed: 0.78, green: 0.40, blue: 0.05, alpha: 1.0)
-    }))
+    /// Semantic status amber/orange (adapts automatically to macOS Light, Dark, and Increased Contrast).
+    public static let statusWarning: Color = .orange
 
-    /// Subtle Emerald gradient for active badges and squircle icons
     public static let successGradient = LinearGradient(
         colors: [
-            Color(red: 0.16, green: 0.68, blue: 0.38),
-            Color(red: 0.08, green: 0.50, blue: 0.26)
+            Color(red: 0.20, green: 0.78, blue: 0.35),
+            Color(red: 0.12, green: 0.62, blue: 0.28)
         ],
         startPoint: .topLeading,
         endPoint: .bottomTrailing
     )
 
-    /// Subtle Amber gradient for warning badges and squircle icons
     public static let warningGradient = LinearGradient(
         colors: [
-            Color(red: 0.95, green: 0.60, blue: 0.15),
-            Color(red: 0.80, green: 0.42, blue: 0.08)
+            Color(red: 1.00, green: 0.62, blue: 0.04),
+            Color(red: 0.90, green: 0.46, blue: 0.00)
         ],
         startPoint: .topLeading,
         endPoint: .bottomTrailing
     )
+
+    /// Adjusts foreground legibility of semantic accent colors on light vs dark glass surfaces.
+    public static func accessibleForeground(_ base: Color, for colorScheme: ColorScheme) -> Color {
+        if base == .secondary {
+            return .secondary
+        }
+        if #available(macOS 15, *) {
+            return colorScheme == .light
+                ? base.mix(with: .black, by: 0.22)
+                : base.mix(with: .white, by: 0.12)
+        }
+        return base
+    }
 }
 
-// MARK: - Window Translucency Configurator
+// MARK: - Adaptive Detail Canvas Background
 
-/// Configures NSWindow to be completely transparent with full-size content view so that
-/// the behind-window NSVisualEffectView blurs the actual desktop wallpaper and background windows.
-public struct WindowTranslucencyConfigurator: NSViewRepresentable {
+/// Provides an appearance-aware macOS backdrop behind detail `ScrollView` content so Liquid Glass
+/// cards maintain crisp optical separation in both Light Mode and Dark Mode, while respecting
+/// the macOS "Reduce transparency" accessibility setting.
+public struct AdaptiveCanvasBackground: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
     public init() {}
 
-    public func makeNSView(context: Context) -> WindowTranslucencyView {
-        WindowTranslucencyView()
-    }
+    public var body: some View {
+        ZStack {
+            Color(nsColor: colorScheme == .light ? .underPageBackgroundColor : .windowBackgroundColor)
 
-    public func updateNSView(_ nsView: WindowTranslucencyView, context: Context) {}
+            if !reduceTransparency {
+                LinearGradient(
+                    colors: [
+                        Color.accentColor.opacity(colorScheme == .light ? 0.04 : 0.07),
+                        Color.clear,
+                        Color.indigo.opacity(colorScheme == .light ? 0.03 : 0.05)
+                    ],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+            }
+        }
+        .ignoresSafeArea()
+    }
 }
 
-public final class WindowTranslucencyView: NSView {
-    override public func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        guard let window = self.window else { return }
+// MARK: - Liquid Glass Container
 
-        window.isOpaque = false
-        window.backgroundColor = .clear
-        window.titlebarAppearsTransparent = true
-        window.titleVisibility = .hidden
-        window.styleMask.insert(.fullSizeContentView)
-        window.hasShadow = true
-        window.isMovableByWindowBackground = true
-        window.contentView?.wantsLayer = true
-        window.contentView?.layer?.backgroundColor = NSColor.clear.cgColor
+/// Wraps sibling glass elements in `GlassEffectContainer` on macOS 26+ so glass surfaces share
+/// a unified optical sampling region and can blend/morph smoothly.
+public struct GlassGroup<Content: View>: View {
+    public let spacing: CGFloat
+    @ViewBuilder public let content: () -> Content
 
-        DispatchQueue.main.async { [weak window] in
-            guard let window, let themeFrame = window.contentView?.superview else { return }
+    public init(spacing: CGFloat = 16, @ViewBuilder content: @escaping () -> Content) {
+        self.spacing = spacing
+        self.content = content
+    }
 
-            func findTitlebarContainer(in v: NSView) -> NSView? {
-                if "\(type(of: v))".contains("TitlebarContainer") {
-                    return v
-                }
-                for sub in v.subviews {
-                    if let found = findTitlebarContainer(in: sub) {
-                        return found
-                    }
-                }
-                return nil
+    public var body: some View {
+        if #available(macOS 26, *) {
+            GlassEffectContainer(spacing: spacing) {
+                content()
             }
+        } else {
+            content()
+        }
+    }
+}
 
-            if let titlebarContainer = findTitlebarContainer(in: themeFrame) {
-                let backdropId = NSUserInterfaceItemIdentifier("M14tTitlebarBackdrop")
-                if !titlebarContainer.subviews.contains(where: { $0.identifier == backdropId }) {
-                    let backdrop = NSVisualEffectView(frame: titlebarContainer.bounds)
-                    backdrop.identifier = backdropId
-                    backdrop.autoresizingMask = [.width, .height]
-                    backdrop.material = .headerView
-                    backdrop.blendingMode = .withinWindow
-                    backdrop.state = .active
+// MARK: - Liquid Glass Card
 
-                    let separator = NSBox(frame: NSRect(x: 0, y: 0, width: titlebarContainer.bounds.width, height: 1))
-                    separator.identifier = NSUserInterfaceItemIdentifier("M14tTitlebarSeparator")
-                    separator.boxType = .custom
-                    separator.borderColor = .separatorColor
-                    separator.borderWidth = 1
-                    separator.fillColor = .clear
-                    separator.autoresizingMask = [.width, .minYMargin]
+/// Primary section container using native `.glassEffect` on macOS 26+ with appearance-aware edge
+/// definition for both Light and Dark themes, and solid control surfaces when Reduce Transparency is on.
+public struct GlassCard<Content: View>: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
-                    titlebarContainer.addSubview(backdrop, positioned: .below, relativeTo: nil)
-                    titlebarContainer.addSubview(separator, positioned: .above, relativeTo: backdrop)
+    public let cornerRadius: CGFloat
+    public let padding: CGFloat
+    public let tint: Color?
+    @ViewBuilder public let content: () -> Content
+
+    private var borderStrokeColor: Color {
+        colorScheme == .light
+            ? Color.black.opacity(0.07)
+            : Color.white.opacity(0.10)
+    }
+
+    public init(
+        cornerRadius: CGFloat = 16,
+        padding: CGFloat = 18,
+        tint: Color? = nil,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.cornerRadius = cornerRadius
+        self.padding = padding
+        self.tint = tint
+        self.content = content
+    }
+
+    public var body: some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let base = content()
+            .padding(padding)
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+        if reduceTransparency {
+            base
+                .background(Color(nsColor: .controlBackgroundColor), in: shape)
+                .overlay(shape.strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1))
+        } else if #available(macOS 26, *) {
+            Group {
+                if let tint {
+                    base.glassEffect(.regular.tint(tint), in: .rect(cornerRadius: cornerRadius))
+                } else {
+                    base.glassEffect(.regular, in: .rect(cornerRadius: cornerRadius))
                 }
+            }
+            .overlay(shape.strokeBorder(borderStrokeColor, lineWidth: 0.75))
+            .shadow(
+                color: Color.black.opacity(colorScheme == .light ? 0.04 : 0.16),
+                radius: colorScheme == .light ? 6 : 10,
+                x: 0,
+                y: 2
+            )
+        } else {
+            base
+                .background {
+                    shape
+                        .fill(tint.map { $0.opacity(colorScheme == .light ? 0.06 : 0.10) } ?? .clear)
+                        .background(
+                            colorScheme == .light ? .thickMaterial : .regularMaterial,
+                            in: shape
+                        )
+                }
+                .overlay(shape.strokeBorder(borderStrokeColor, lineWidth: 1))
+                .shadow(
+                    color: Color.black.opacity(colorScheme == .light ? 0.04 : 0.14),
+                    radius: 6,
+                    x: 0,
+                    y: 2
+                )
+        }
+    }
+}
+
+// MARK: - Interactive Liquid Glass Tile
+
+/// Tappable selection card using interactive Liquid Glass (`.interactive()`) with adaptive
+/// Light and Dark mode selection contrast.
+public struct SelectableGlassTile<Content: View>: View {
+    public let isSelected: Bool
+    public let tint: Color
+    public let cornerRadius: CGFloat
+    public let action: () -> Void
+    @ViewBuilder public let content: () -> Content
+
+    public init(
+        isSelected: Bool,
+        tint: Color = .accentColor,
+        cornerRadius: CGFloat = 14,
+        action: @escaping () -> Void,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.isSelected = isSelected
+        self.tint = tint
+        self.cornerRadius = cornerRadius
+        self.action = action
+        self.content = content
+    }
+
+    public var body: some View {
+        Button(action: action) {
+            content()
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .modifier(InteractiveTileGlassModifier(isSelected: isSelected, tint: tint, cornerRadius: cornerRadius))
+    }
+}
+
+private struct InteractiveTileGlassModifier: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    let isSelected: Bool
+    let tint: Color
+    let cornerRadius: CGFloat
+
+    private var strokeColor: Color {
+        if isSelected {
+            return tint.opacity(colorScheme == .light ? 0.70 : 0.55)
+        }
+        return colorScheme == .light ? Color.black.opacity(0.08) : Color.white.opacity(0.10)
+    }
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+
+        if reduceTransparency {
+            content
+                .background(
+                    shape.fill(isSelected ? tint.opacity(colorScheme == .light ? 0.12 : 0.20) : Color(nsColor: .controlBackgroundColor))
+                )
+                .overlay(shape.strokeBorder(strokeColor, lineWidth: isSelected ? 1.5 : 1))
+        } else if #available(macOS 26, *) {
+            content
+                .glassEffect(
+                    isSelected
+                        ? .regular.tint(tint.opacity(colorScheme == .light ? 0.18 : 0.28)).interactive()
+                        : .regular.interactive(),
+                    in: .rect(cornerRadius: cornerRadius)
+                )
+                .overlay(shape.strokeBorder(strokeColor, lineWidth: isSelected ? 1.5 : 0.75))
+        } else {
+            content
+                .background(
+                    shape
+                        .fill(isSelected ? tint.opacity(colorScheme == .light ? 0.12 : 0.18) : Color.clear)
+                        .background(colorScheme == .light ? .thickMaterial : .regularMaterial, in: shape)
+                )
+                .overlay(shape.strokeBorder(strokeColor, lineWidth: isSelected ? 1.5 : 1))
+        }
+    }
+}
+
+// MARK: - Liquid Glass Action Button
+
+public struct GlassActionButton<LabelContent: View>: View {
+    public let isProminent: Bool
+    public let tint: Color?
+    public let controlSize: ControlSize
+    public let action: () -> Void
+    @ViewBuilder public let label: () -> LabelContent
+
+    public init(
+        isProminent: Bool = false,
+        tint: Color? = nil,
+        controlSize: ControlSize = .regular,
+        action: @escaping () -> Void,
+        @ViewBuilder label: @escaping () -> LabelContent
+    ) {
+        self.isProminent = isProminent
+        self.tint = tint
+        self.controlSize = controlSize
+        self.action = action
+        self.label = label
+    }
+
+    public var body: some View {
+        if #available(macOS 26, *) {
+            if isProminent {
+                Button(action: action, label: label)
+                    .buttonStyle(.glassProminent)
+                    .tint(tint)
+                    .controlSize(controlSize)
+            } else {
+                Button(action: action, label: label)
+                    .buttonStyle(.glass)
+                    .tint(tint)
+                    .controlSize(controlSize)
+            }
+        } else {
+            if isProminent {
+                Button(action: action, label: label)
+                    .buttonStyle(.borderedProminent)
+                    .tint(tint ?? .accentColor)
+                    .controlSize(controlSize)
+            } else {
+                Button(action: action, label: label)
+                    .buttonStyle(.bordered)
+                    .tint(tint)
+                    .controlSize(controlSize)
             }
         }
     }
 }
 
-// MARK: - AppKit Visual Effect Bridge
+// MARK: - Apple System Settings Icon Squircle
 
-/// Native AppKit visual effect view that drives true macOS vibrancy and desktop blur.
-public struct VisualEffectView: NSViewRepresentable {
-    public let material: NSVisualEffectView.Material
-    public let blendingMode: NSVisualEffectView.BlendingMode
-    public let state: NSVisualEffectView.State
-
-    public init(
-        material: NSVisualEffectView.Material = .fullScreenUI,
-        blendingMode: NSVisualEffectView.BlendingMode = .behindWindow,
-        state: NSVisualEffectView.State = .active
-    ) {
-        self.material = material
-        self.blendingMode = blendingMode
-        self.state = state
-    }
-
-    public func makeNSView(context: Context) -> NSVisualEffectView {
-        let view = NSVisualEffectView()
-        view.material = material
-        view.blendingMode = blendingMode
-        view.state = state
-        return view
-    }
-
-    public func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
-        nsView.material = material
-        nsView.blendingMode = blendingMode
-        nsView.state = state
-    }
-}
-
-// MARK: - Apple System Settings Colorful Icon Squircle
-
-/// Vibrant gradient squircle icon representing settings categories and rows (Apple HIG style).
 public struct IconSquircle: View {
+    @Environment(\.colorScheme) private var colorScheme
+
     public let icon: String
     public let gradient: LinearGradient
     public let size: CGFloat
@@ -159,7 +326,7 @@ public struct IconSquircle: View {
     public init(icon: String, color: Color, size: CGFloat = 28) {
         self.icon = icon
         self.gradient = LinearGradient(
-            colors: [color.opacity(0.85), color],
+            colors: [color.opacity(0.86), color],
             startPoint: .topLeading,
             endPoint: .bottomTrailing
         )
@@ -167,22 +334,36 @@ public struct IconSquircle: View {
     }
 
     public var body: some View {
+        let shape = RoundedRectangle(cornerRadius: size * 0.24, style: .continuous)
+
         ZStack {
-            RoundedRectangle(cornerRadius: size * 0.25, style: .continuous)
+            shape
                 .fill(gradient)
                 .frame(width: size, height: size)
-                .shadow(color: Color.black.opacity(0.12), radius: 2, y: 1)
+                .overlay(
+                    shape.strokeBorder(
+                        Color.white.opacity(colorScheme == .light ? 0.28 : 0.16),
+                        lineWidth: 0.75
+                    )
+                )
+                .shadow(
+                    color: Color.black.opacity(colorScheme == .light ? 0.10 : 0.22),
+                    radius: 1.5,
+                    x: 0,
+                    y: 1
+                )
 
             Image(systemName: icon)
-                .font(.system(size: size * 0.52, weight: .semibold))
+                .font(.system(size: size * 0.50, weight: .semibold))
                 .foregroundStyle(.white)
+                .symbolRenderingMode(.hierarchical)
         }
+        .accessibilityHidden(true)
     }
 }
 
-// MARK: - Apple Settings Row
+// MARK: - macOS System Settings Row
 
-/// Standard macOS System Settings row with vibrant squircle icon, title, subtitle, and control.
 public struct SettingRow<TrailingContent: View>: View {
     public let icon: String
     public let iconColor: Color
@@ -206,290 +387,27 @@ public struct SettingRow<TrailingContent: View>: View {
 
     public var body: some View {
         HStack(alignment: .center, spacing: 12) {
-            IconSquircle(icon: icon, color: iconColor)
+            IconSquircle(icon: icon, color: iconColor, size: 26)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
-                    .font(.system(.body, design: .rounded, weight: .medium))
+                    .font(.body)
                     .foregroundStyle(.primary)
 
                 if let subtitle {
                     Text(subtitle)
-                        .font(.system(.caption, design: .default))
-                        .foregroundStyle(Color.primary.opacity(0.72))
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
 
-            Spacer()
+            Spacer(minLength: 16)
 
             trailing()
                 .toggleStyle(.switch)
         }
         .padding(.vertical, 4)
-    }
-}
-
-// MARK: - Liquid Glass Container
-
-/// Groups multiple Liquid Glass elements for GPU blending, morphing, and optimal rendering.
-public struct GlassGroup<Content: View>: View {
-    public let spacing: CGFloat
-    @ViewBuilder public let content: () -> Content
-
-    public init(spacing: CGFloat = 16, @ViewBuilder content: @escaping () -> Content) {
-        self.spacing = spacing
-        self.content = content
-    }
-
-    public var body: some View {
-        if #available(macOS 26, *) {
-            GlassEffectContainer(spacing: spacing) {
-                content()
-            }
-        } else {
-            content()
-        }
-    }
-}
-
-// MARK: - Liquid Glass Card
-
-/// Translucent card with specular highlight rim and dynamic material.
-public struct GlassCard<Content: View>: View {
-    public let cornerRadius: CGFloat
-    public let padding: CGFloat
-    public let tint: Color?
-    public let isInteractive: Bool
-    @ViewBuilder public let content: () -> Content
-
-    public init(
-        cornerRadius: CGFloat = 14,
-        padding: CGFloat = 16,
-        tint: Color? = nil,
-        isInteractive: Bool = false,
-        @ViewBuilder content: @escaping () -> Content
-    ) {
-        self.cornerRadius = cornerRadius
-        self.padding = padding
-        self.tint = tint
-        self.isInteractive = isInteractive
-        self.content = content
-    }
-
-    public var body: some View {
-        if #available(macOS 26, *) {
-            glassContent
-        } else {
-            fallbackContent
-        }
-    }
-
-    @available(macOS 26, *)
-    @ViewBuilder
-    private var glassContent: some View {
-        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        Group {
-            if let tint {
-                if isInteractive {
-                    content()
-                        .padding(padding)
-                        .glassEffect(.regular.tint(tint).interactive(), in: .rect(cornerRadius: cornerRadius))
-                } else {
-                    content()
-                        .padding(padding)
-                        .glassEffect(.regular.tint(tint), in: .rect(cornerRadius: cornerRadius))
-                }
-            } else {
-                if isInteractive {
-                    content()
-                        .padding(padding)
-                        .glassEffect(.regular.interactive(), in: .rect(cornerRadius: cornerRadius))
-                } else {
-                    content()
-                        .padding(padding)
-                        .glassEffect(.regular, in: .rect(cornerRadius: cornerRadius))
-                }
-            }
-        }
-        .overlay(
-            shape.strokeBorder(
-                LinearGradient(
-                    colors: [
-                        Color.white.opacity(0.35),
-                        Color.white.opacity(0.10),
-                        Color.primary.opacity(0.04)
-                    ],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                ),
-                lineWidth: 1
-            )
-        )
-        .shadow(color: Color.black.opacity(0.05), radius: 8, x: 0, y: 3)
-    }
-
-    private var fallbackContent: some View {
-        content()
-            .padding(padding)
-            .background(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(tint != nil ? tint!.opacity(0.08) : Color.clear)
-                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(
-                        LinearGradient(
-                            colors: [
-                                Color.white.opacity(0.30),
-                                Color.white.opacity(0.08),
-                                Color.primary.opacity(0.03)
-                            ],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ),
-                        lineWidth: 1
-                    )
-            )
-            .shadow(color: Color.black.opacity(0.06), radius: 8, x: 0, y: 3)
-    }
-}
-
-// MARK: - Glass Action Label Style
-
-public struct GlassActionLabelStyle: LabelStyle {
-    public init() {}
-
-    public func makeBody(configuration: Configuration) -> some View {
-        HStack(spacing: 6) {
-            configuration.icon
-                .imageScale(.medium)
-                .frame(width: 14, height: 14)
-            configuration.title
-                .lineLimit(1)
-        }
-        .frame(height: 16)
-    }
-}
-
-// MARK: - Liquid Glass Action Button
-
-public struct GlassActionButton<LabelContent: View>: View {
-    public let isProminent: Bool
-    public let tint: Color?
-    public let action: () -> Void
-    @ViewBuilder public let label: () -> LabelContent
-
-    public init(
-        isProminent: Bool = false,
-        tint: Color? = nil,
-        action: @escaping () -> Void,
-        @ViewBuilder label: @escaping () -> LabelContent
-    ) {
-        self.isProminent = isProminent
-        self.tint = tint
-        self.action = action
-        self.label = label
-    }
-
-    public var body: some View {
-        Group {
-            if #available(macOS 26, *) {
-                if isProminent {
-                    Button(action: action, label: label)
-                        .buttonStyle(.glassProminent)
-                        .tint(tint)
-                } else {
-                    Button(action: action, label: label)
-                        .buttonStyle(.glass)
-                        .tint(tint)
-                }
-            } else {
-                if isProminent {
-                    Button(action: action, label: label)
-                        .buttonStyle(.borderedProminent)
-                        .tint(tint ?? .accentColor)
-                } else {
-                    Button(action: action, label: label)
-                        .buttonStyle(.bordered)
-                        .tint(tint)
-                }
-            }
-        }
-        .controlSize(.regular)
-        .frame(height: 28)
-        .labelStyle(GlassActionLabelStyle())
-    }
-}
-
-// MARK: - Status Dot
-
-public struct StatusDot: View {
-    public let color: Color
-    public let isPulsing: Bool
-    @State private var pulse: CGFloat = 1.0
-
-    public init(color: Color, isPulsing: Bool = false) {
-        self.color = color
-        self.isPulsing = isPulsing
-    }
-
-    public var body: some View {
-        ZStack {
-            if isPulsing {
-                Circle()
-                    .stroke(color.opacity(0.4), lineWidth: 2)
-                    .scaleEffect(pulse)
-                    .opacity(1.8 - Double(pulse))
-                    .onAppear {
-                        withAnimation(.easeInOut(duration: 1.6).repeatForever(autoreverses: false)) {
-                            pulse = 2.0
-                        }
-                    }
-            }
-            Circle()
-                .fill(color)
-                .frame(width: 8, height: 8)
-                .shadow(color: color.opacity(0.4), radius: 2)
-        }
-        .frame(width: 16, height: 16)
-    }
-}
-
-// MARK: - Glass Badge
-
-public struct GlassBadge: View {
-    public let text: String
-    public let icon: String?
-    public let color: Color
-
-    public init(text: String, icon: String? = nil, color: Color = AppColor.statusSuccess) {
-        self.text = text
-        self.icon = icon
-        self.color = color
-    }
-
-    public var body: some View {
-        HStack(spacing: 5) {
-            if let icon {
-                Image(systemName: icon)
-                    .font(.system(size: 10, weight: .bold))
-            }
-            Text(text)
-                .font(.system(size: 11, weight: .bold, design: .rounded))
-        }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 4)
-        .foregroundStyle(color)
-        .background(
-            Capsule()
-                .fill(color.opacity(0.12))
-        )
-        .overlay(
-            Capsule()
-                .strokeBorder(color.opacity(0.35), lineWidth: 1.0)
-        )
     }
 }
 
@@ -510,55 +428,155 @@ public struct GlassSectionHeader: View {
 
     public var body: some View {
         HStack(alignment: .center, spacing: 10) {
-            IconSquircle(icon: icon, color: iconColor, size: 30)
+            IconSquircle(icon: icon, color: iconColor, size: 28)
 
             VStack(alignment: .leading, spacing: 1) {
                 Text(title)
-                    .font(.system(.headline, design: .rounded, weight: .bold))
+                    .font(.headline)
                     .foregroundStyle(.primary)
+
                 if let subtitle {
                     Text(subtitle)
-                        .font(.system(.caption, design: .default))
-                        .foregroundStyle(Color.primary.opacity(0.75))
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
                 }
             }
-            Spacer()
+
+            Spacer(minLength: 8)
         }
     }
 }
 
-// MARK: - Spinning Refresh Icon
+// MARK: - Status Pill / Badge
+
+/// Semantic status capsule with high-contrast legibility in both Light Mode and Dark Mode.
+public struct GlassBadge: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    public let text: String
+    public let icon: String?
+    public let color: Color
+    public let prominentGlass: Bool
+
+    public init(
+        text: String,
+        icon: String? = nil,
+        color: Color = AppColor.statusSuccess,
+        prominentGlass: Bool = false
+    ) {
+        self.text = text
+        self.icon = icon
+        self.color = color
+        self.prominentGlass = prominentGlass
+    }
+
+    public var body: some View {
+        let resolvedForeground = AppColor.accessibleForeground(color, for: colorScheme)
+        let fillOpacity = colorScheme == .light ? 0.14 : 0.18
+        let strokeOpacity = colorScheme == .light ? 0.28 : 0.32
+
+        let label = HStack(spacing: 4) {
+            if let icon {
+                Image(systemName: icon)
+                    .font(.caption2.weight(.semibold))
+            }
+            Text(text)
+                .font(.caption.weight(.semibold))
+                .monospacedDigit()
+        }
+        .foregroundStyle(resolvedForeground)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+
+        if prominentGlass, !reduceTransparency, #available(macOS 26, *) {
+            label
+                .glassEffect(.regular.tint(color.opacity(fillOpacity)), in: .capsule)
+        } else {
+            label
+                .background(color.opacity(fillOpacity), in: Capsule())
+                .overlay(Capsule().strokeBorder(color.opacity(strokeOpacity), lineWidth: 0.75))
+        }
+    }
+}
+
+// MARK: - Status Indicator Dot
+
+public struct StatusDot: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    public let color: Color
+    public let isPulsing: Bool
+
+    @State private var pulseExpanded = false
+
+    public init(color: Color, isPulsing: Bool = false) {
+        self.color = color
+        self.isPulsing = isPulsing
+    }
+
+    public var body: some View {
+        let resolvedColor = AppColor.accessibleForeground(color, for: colorScheme)
+
+        ZStack {
+            Circle()
+                .stroke(resolvedColor.opacity(isPulsing ? 0.42 : 0), lineWidth: 1.5)
+                .scaleEffect(pulseExpanded ? 1.9 : 1.0)
+                .opacity(pulseExpanded ? 0.0 : (isPulsing ? 1.0 : 0.0))
+
+            Circle()
+                .fill(resolvedColor)
+                .frame(width: 8, height: 8)
+        }
+        .frame(width: 16, height: 16)
+        .task(id: isPulsing) {
+            guard isPulsing else {
+                pulseExpanded = false
+                return
+            }
+            withAnimation(.easeOut(duration: 1.5).repeatForever(autoreverses: false)) {
+                pulseExpanded = true
+            }
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+// MARK: - Refresh Symbol
 
 public struct SpinningRefreshIcon: View {
     public let systemName: String
     public let size: CGFloat
     public let isRefreshing: Bool
 
-    @State private var angle: Double = 0
+    @State private var fallbackAngle: Double = 0
 
-    public init(systemName: String = "arrow.triangle.2.circlepath", size: CGFloat = 13, isRefreshing: Bool) {
+    public init(systemName: String = "arrow.clockwise", size: CGFloat = 13, isRefreshing: Bool) {
         self.systemName = systemName
         self.size = size
         self.isRefreshing = isRefreshing
     }
 
     public var body: some View {
-        Image(systemName: systemName)
-            .font(.system(size: size, weight: .semibold))
-            .rotationEffect(.degrees(angle))
-            .task(id: isRefreshing) {
-                guard isRefreshing else { return }
-                var spun: Double = 0
-                while !Task.isCancelled {
-                    angle = (angle + 12).truncatingRemainder(dividingBy: 360)
-                    spun += 12
-                    try? await Task.sleep(nanoseconds: 16_000_000)
-                    if !isRefreshing && spun >= 360 && angle == 0 {
-                        break
+        if #available(macOS 15, *) {
+            Image(systemName: systemName)
+                .font(.system(size: size, weight: .medium))
+                .symbolEffect(.rotate, isActive: isRefreshing)
+        } else {
+            Image(systemName: systemName)
+                .font(.system(size: size, weight: .medium))
+                .rotationEffect(.degrees(fallbackAngle))
+                .task(id: isRefreshing) {
+                    guard isRefreshing else {
+                        fallbackAngle = 0
+                        return
                     }
+                    while !Task.isCancelled && isRefreshing {
+                        fallbackAngle = (fallbackAngle + 12).truncatingRemainder(dividingBy: 360)
+                        try? await Task.sleep(nanoseconds: 16_000_000)
+                    }
+                    fallbackAngle = 0
                 }
-                angle = 0
-            }
+        }
     }
 }
-

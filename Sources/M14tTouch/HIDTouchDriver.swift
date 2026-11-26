@@ -77,6 +77,13 @@ public final class HIDTouchDriver {
     private var isInputMonitoringTrusted = false
     private var isHidOpen = false
 
+    public private(set) var isRunning = false
+    public var onPermissionStateChanged: ((_ accessibility: Bool, _ inputMonitoring: Bool) -> Void)?
+    public var onLog: ((String) -> Void)?
+
+    public var isAccessibilityPermissionGranted: Bool { isAccessibilityTrusted }
+    public var isInputMonitoringPermissionGranted: Bool { isInputMonitoringTrusted && isHidOpen }
+
     public init(config: TouchConfig) {
         self.config = config
         self.gestureEngine = GestureEngine(config: config)
@@ -97,6 +104,9 @@ public final class HIDTouchDriver {
     // MARK: - Lifecycle
 
     public func start() {
+        guard !isRunning else { return }
+        isRunning = true
+
         refreshTargetDisplay(logUpdate: true)
 
         let observer = DisplayReconfigurationObserver { [weak self] in
@@ -169,6 +179,7 @@ public final class HIDTouchDriver {
             self.manager = nil
         }
         isHidOpen = false
+        isRunning = false
         fingerSlots.removeAll()
     }
 
@@ -190,6 +201,31 @@ public final class HIDTouchDriver {
             activeConfig: config
         )
         DaemonStateStore.save(state)
+        onPermissionStateChanged?(trustedAX, trustedIM)
+    }
+
+    public func recheckPermissions() {
+        let trustedAXNow = AXIsProcessTrusted()
+        let trustedIMNow = (IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted)
+
+        if trustedIMNow && (!isInputMonitoringTrusted || !isHidOpen) {
+            isInputMonitoringTrusted = true
+            log("✅ Input Monitoring permission granted — opening M14t HID digitizer!")
+            openHIDManager()
+        } else if !trustedIMNow && isInputMonitoringTrusted {
+            isInputMonitoringTrusted = false
+        }
+
+        if trustedAXNow && !isAccessibilityTrusted {
+            isAccessibilityTrusted = true
+            log("✅ Accessibility permission granted — pointer & trackpad gestures active!")
+            setupCursorAutoReturnTap()
+        } else if !trustedAXNow && isAccessibilityTrusted {
+            isAccessibilityTrusted = false
+            tearDownCursorAutoReturnTap()
+        }
+
+        updateDaemonState()
     }
 
     private func startPermissionMonitor() {
@@ -567,14 +603,46 @@ public final class HIDTouchDriver {
     // MARK: - Cursor Auto-Return to Main Display
 
     public func updateConfig(_ newConfig: TouchConfig) {
+        let oldConfig = self.config
         self.config = newConfig
         self.gestureEngine.config = newConfig
         self.mapper.invertX = newConfig.invertX
         self.mapper.invertY = newConfig.invertY
+
+        if oldConfig.displayResolutionPreset != newConfig.displayResolutionPreset {
+            hasAppliedResolutionPreset = false
+        }
+        if oldConfig.displayIndex != newConfig.displayIndex ||
+            oldConfig.autoDetectM14tDisplay != newConfig.autoDetectM14tDisplay ||
+            oldConfig.displayResolutionPreset != newConfig.displayResolutionPreset {
+            refreshTargetDisplay(logUpdate: true)
+        }
+
+        if oldConfig.autoCalibrate != newConfig.autoCalibrate ||
+            oldConfig.manualXMin != newConfig.manualXMin ||
+            oldConfig.manualXMax != newConfig.manualXMax ||
+            oldConfig.manualYMin != newConfig.manualYMin ||
+            oldConfig.manualYMax != newConfig.manualYMax {
+            resolveCalibration()
+        }
+
         if newConfig.returnCursorToMainDisplay {
             setupCursorAutoReturnTap()
         } else {
             tearDownCursorAutoReturnTap()
+        }
+
+        updateDaemonState()
+    }
+
+    public func setAutoCalibrate(_ enabled: Bool) {
+        config.autoCalibrate = enabled
+        if enabled {
+            observed = ObservedRange()
+            log("🎯 Auto-calibrate ON — touch all four corners of the M14t screen")
+        } else {
+            resolveCalibration()
+            log("✅ Auto-calibrate OFF")
         }
     }
 
@@ -730,8 +798,12 @@ public final class HIDTouchDriver {
     private func hex(_ value: Int) -> String { String(format: "%04X", value) }
 
     private func log(_ message: String) {
-        print(message)
-        fflush(stdout)
+        if let onLog {
+            onLog(message)
+        } else {
+            print(message)
+            fflush(stdout)
+        }
     }
 }
 

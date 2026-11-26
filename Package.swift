@@ -28,7 +28,12 @@ let package = Package(
         .executableTarget(
             name: "M14tTouchApp",
             dependencies: ["M14tTouchCore"],
-            path: "Sources/M14tTouchApp"
+            path: "Sources/M14tTouchApp",
+            linkerSettings: [
+                .linkedFramework("ServiceManagement"),
+                .linkedFramework("ApplicationServices"),
+                .linkedFramework("IOKit")
+            ]
         ),
         .testTarget(
             name: "M14tTouchTests",

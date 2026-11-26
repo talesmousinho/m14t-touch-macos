@@ -1,5 +1,5 @@
-import SwiftUI
 import M14tTouchCore
+import SwiftUI
 
 public struct SmartPencilView: View {
     @EnvironmentObject private var model: SettingsModel
@@ -8,25 +8,24 @@ public struct SmartPencilView: View {
 
     public var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                SmartPencilMasterCard(
-                    stylusEnabled: $model.preferences.stylusEnabled,
-                    palmRejection: $model.preferences.palmRejectionWhileStylusInRange
-                )
+            GlassGroup(spacing: 16) {
+                VStack(alignment: .leading, spacing: 16) {
+                    SmartPencilMasterCard(
+                        stylusEnabled: $model.preferences.stylusEnabled,
+                        palmRejection: $model.preferences.palmRejectionWhileStylusInRange
+                    )
 
-                BarrelButtonsCard(
-                    stylusEnabled: model.preferences.stylusEnabled,
-                    bottomAction: $model.preferences.barrelButtonAction,
-                    topAction: $model.preferences.secondaryBarrelButtonAction
-                )
+                    BarrelButtonsCard(
+                        stylusEnabled: model.preferences.stylusEnabled,
+                        bottomAction: $model.preferences.barrelButtonAction,
+                        topAction: $model.preferences.secondaryBarrelButtonAction
+                    )
 
-                DigitizerSpecsCard()
+                    DigitizerSpecsGrid()
+                }
             }
-            .padding(.horizontal, 24)
-            .padding(.top, 16)
-            .padding(.bottom, 24)
+            .padding(24)
         }
-        .scrollContentBackground(.hidden)
     }
 }
 
@@ -37,34 +36,29 @@ private struct SmartPencilMasterCard: View {
     @Binding var palmRejection: Bool
 
     var body: some View {
-        GlassCard(padding: 20) {
-            VStack(alignment: .leading, spacing: 16) {
-                HStack {
+        GlassCard {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(alignment: .center, spacing: 10) {
                     GlassSectionHeader(
-                        title: "Smart Pencil & Active Stylus",
-                        subtitle: "Lenovo Active Pen with 4096 levels of hardware pressure sensitivity and tilt reporting",
+                        title: "Lenovo Active Pen (Smart Pencil)",
+                        subtitle: "Wacom AES digitizer input with native macOS tablet pressure and tilt events",
                         icon: "pencil.tip.crop.circle",
                         iconColor: .pink
                     )
 
-                    Spacer()
-
-                    Toggle("", isOn: $stylusEnabled)
-                        .toggleStyle(.switch)
+                    Toggle("Enable Smart Pencil", isOn: $stylusEnabled)
                         .labelsHidden()
                 }
 
                 Divider()
-                    .opacity(0.3)
 
                 SettingRow(
                     icon: "hand.raised.slash.fill",
                     iconColor: .orange,
                     title: "Palm Rejection in Hover Range",
-                    subtitle: "Suppresses finger touch while pen tip is within 15mm of the screen glass"
+                    subtitle: "Ignores finger touches automatically while the pen tip hovers within 15 mm of the glass"
                 ) {
-                    Toggle("", isOn: $palmRejection)
-                        .toggleStyle(.switch)
+                    Toggle("Palm Rejection", isOn: $palmRejection)
                         .labelsHidden()
                         .disabled(!stylusEnabled)
                 }
@@ -81,58 +75,36 @@ private struct BarrelButtonsCard: View {
     @Binding var topAction: StylusButtonAction
 
     var body: some View {
-        GlassCard(padding: 20) {
-            VStack(alignment: .leading, spacing: 16) {
+        GlassCard {
+            VStack(alignment: .leading, spacing: 14) {
                 GlassSectionHeader(
-                    title: "Side Barrel Buttons",
-                    subtitle: "Customize actions triggered by the physical rocker buttons on the stylus body",
+                    title: "Barrel Buttons",
+                    subtitle: "Assign macOS tablet and shortcut actions to the two physical side buttons",
                     icon: "slider.vertical.3",
                     iconColor: .indigo
                 )
 
                 Divider()
-                    .opacity(0.3)
 
                 VStack(spacing: 12) {
                     SettingRow(
                         icon: "cursorarrow.click.2",
                         iconColor: .blue,
-                        title: "Bottom Barrel Button",
-                        subtitle: "Closest to pen tip (standard primary index finger hold)"
+                        title: "Lower Barrel Button",
+                        subtitle: "Closest to the pen tip (primary index-finger button)"
                     ) {
-                        Picker("Bottom Button", selection: $bottomAction) {
-                            ForEach(StylusButtonAction.allCases, id: \.self) { action in
-                                HStack {
-                                    Image(systemName: iconForAction(action))
-                                    Text(action.label)
-                                }
-                                .tag(action)
-                            }
-                        }
-                        .labelsHidden()
-                        .frame(width: 250)
+                        StylusActionPicker(title: "Lower Barrel Button", selection: $bottomAction)
                     }
 
                     Divider()
-                        .opacity(0.2)
 
                     SettingRow(
                         icon: "eraser.line.dashed",
                         iconColor: .purple,
-                        title: "Top Barrel Button",
-                        subtitle: "Secondary upper button on the pen barrel"
+                        title: "Upper Barrel Button",
+                        subtitle: "Secondary upper rocker button on the pen barrel"
                     ) {
-                        Picker("Top Button", selection: $topAction) {
-                            ForEach(StylusButtonAction.allCases, id: \.self) { action in
-                                HStack {
-                                    Image(systemName: iconForAction(action))
-                                    Text(action.label)
-                                }
-                                .tag(action)
-                            }
-                        }
-                        .labelsHidden()
-                        .frame(width: 250)
+                        StylusActionPicker(title: "Upper Barrel Button", selection: $topAction)
                     }
                 }
                 .disabled(!stylusEnabled)
@@ -140,72 +112,70 @@ private struct BarrelButtonsCard: View {
             }
         }
     }
+}
 
-    private func iconForAction(_ action: StylusButtonAction) -> String {
+private struct StylusActionPicker: View {
+    let title: String
+    @Binding var selection: StylusButtonAction
+
+    var body: some View {
+        Picker(title, selection: $selection) {
+            ForEach(StylusButtonAction.allCases, id: \.self) { action in
+                Label(action.label, systemImage: symbolName(for: action))
+                    .tag(action)
+            }
+        }
+        .labelsHidden()
+        .frame(width: 240)
+    }
+
+    private func symbolName(for action: StylusButtonAction) -> String {
         switch action {
-        case .rightClick:  return "cursorarrow.click.2"
-        case .eraser:      return "eraser.line.dashed"
+        case .rightClick: return "cursorarrow.click.2"
+        case .eraser: return "eraser.line.dashed"
         case .middleClick: return "arrow.up.and.down.and.arrow.left.and.right"
         case .doubleClick: return "hand.tap"
-        case .undo:        return "arrow.uturn.backward"
-        case .disabled:    return "nosign"
+        case .undo: return "arrow.uturn.backward"
+        case .disabled: return "nosign"
         }
     }
 }
 
-// MARK: - Digitizer Specs Card
+// MARK: - Digitizer Specs Grid (Sibling Liquid Glass Tiles)
 
-private struct DigitizerSpecsCard: View {
+private struct DigitizerSpecsGrid: View {
     var body: some View {
-        GlassCard(padding: 20) {
-            VStack(alignment: .leading, spacing: 14) {
-                GlassSectionHeader(
-                    title: "Active Digitizer Specifications",
-                    subtitle: "Wacom AES 2.0 / Lenovo Active Pen hardware capabilities supported by the M14t driver",
-                    icon: "info.circle.fill",
-                    iconColor: .teal
-                )
-
-                Divider()
-                    .opacity(0.3)
-
-                HStack(spacing: 16) {
-                    SpecPill(icon: "waveform", iconColor: .pink, title: "4,096 Levels", subtitle: "Pressure Curve")
-                    SpecPill(icon: "angle", iconColor: .purple, title: "±60° Tilt", subtitle: "X/Y Vector")
-                    SpecPill(icon: "bolt.horizontal.fill", iconColor: .blue, title: "240 Hz", subtitle: "Sample Rate")
-                    SpecPill(icon: "hand.raised.slash.fill", iconColor: .orange, title: "Hardware", subtitle: "Palm Reject")
-                }
+        GlassGroup(spacing: 12) {
+            HStack(spacing: 12) {
+                SpecGlassTile(icon: "waveform", color: .pink, title: "4,096 Levels", subtitle: "Tip Pressure")
+                SpecGlassTile(icon: "angle", color: .purple, title: "±60° Tilt", subtitle: "X/Y Vector")
+                SpecGlassTile(icon: "bolt.horizontal.fill", color: .blue, title: "240 Hz", subtitle: "Report Rate")
+                SpecGlassTile(icon: "hand.raised.slash.fill", color: .orange, title: "Hardware", subtitle: "Palm Reject")
             }
         }
     }
 }
 
-// MARK: - Spec Pill
-
-private struct SpecPill: View {
+private struct SpecGlassTile: View {
     let icon: String
-    let iconColor: Color
+    let color: Color
     let title: String
     let subtitle: String
 
     var body: some View {
-        HStack(spacing: 10) {
-            IconSquircle(icon: icon, color: iconColor, size: 28)
+        GlassCard(cornerRadius: 14, padding: 12) {
+            HStack(spacing: 10) {
+                IconSquircle(icon: icon, color: color, size: 28)
 
-            VStack(alignment: .leading, spacing: 1) {
-                Text(title)
-                    .font(.system(.caption, design: .rounded, weight: .bold))
-                    .foregroundStyle(.primary)
-                Text(subtitle)
-                    .font(.system(.caption2, design: .default))
-                    .foregroundStyle(Color.primary.opacity(0.72))
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title)
+                        .font(.subheadline.weight(.semibold))
+                        .monospacedDigit()
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(10)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(iconColor.opacity(0.08))
-        )
     }
 }

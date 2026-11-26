@@ -1,7 +1,10 @@
 import AppKit
+import ApplicationServices
 import CoreGraphics
 import Foundation
+import IOKit.hid
 import M14tTouchCore
+import ServiceManagement
 import SwiftUI
 
 public enum SettingsTab: String, CaseIterable, Identifiable {
@@ -34,20 +37,24 @@ public final class SettingsModel: ObservableObject {
     @Published public var isRefreshingPermissions = false
     @Published public var isRefreshingDisplays = false
 
-    @Published public var isHelperInstalled = false
-    @Published public var isHelperRunning = false
-    @Published public var helperPID: Int? = nil
-    @Published public var activeDriverConfig: TouchConfig?
+    @Published public var isDriverRunning = false
+    @Published public var driverPID: Int? = nil
 
     @Published public var selectedTab: SettingsTab = .service
     @Published public var isSaving = false
     @Published public var saveSuccess = false
 
-    private var initialLoadedPreferences: AppPreferences
-    private var calibrationProcess: Process?
+    private var driver: HIDTouchDriver?
+    private var lastAppliedPreferences: AppPreferences
+    private var debouncedSaveTask: Task<Void, Never>?
     private var periodicTimer: Timer?
     private var notificationObserver: NSObjectProtocol?
-    private var isPermissionProbeInFlight = false
+
+    private static let logDirectoryURL: URL = FileManager.default
+        .homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Logs/M14tTouch", isDirectory: true)
+
+    private static let logFileURL: URL = logDirectoryURL.appendingPathComponent("driver.log")
 
     private let timeFormatter: DateFormatter = {
         let df = DateFormatter()
@@ -55,17 +62,21 @@ public final class SettingsModel: ObservableObject {
         return df
     }()
 
-    public init() {
-        let loadedPrefs = PreferencesStore.load() ?? AppPreferences()
-        self.preferences = loadedPrefs
-        self.initialLoadedPreferences = loadedPrefs
-        self.displays = DisplayResolver.all()
-        let daemonState = DaemonStateStore.load()
-        self.accessibilityGranted = daemonState?.isAccessibilityTrusted ?? false
-        self.inputMonitoringGranted = daemonState?.isInputMonitoringTrusted ?? false
-        self.activeDriverConfig = daemonState?.activeConfig
+    private static let logDateFormatter: ISO8601DateFormatter = {
+        let df = ISO8601DateFormatter()
+        df.formatOptions = [.withInternetDateTime]
+        return df
+    }()
 
-        ensureLocalHelperInstalled()
+    public init() {
+        var loadedPrefs = PreferencesStore.load() ?? AppPreferences()
+        loadedPrefs.runAtLogin = (SMAppService.mainApp.status == .enabled)
+        self.preferences = loadedPrefs
+        self.lastAppliedPreferences = loadedPrefs
+        self.displays = DisplayResolver.all()
+
+        cleanupLegacyLaunchAgent()
+        startDriver(savePreferences: false)
         refreshAll(animated: false)
         setupObservers()
     }
@@ -88,11 +99,26 @@ public final class SettingsModel: ObservableObject {
             }
         }
 
-        periodicTimer = Timer.scheduledTimer(withTimeInterval: 4.0, repeats: true) { [weak self] _ in
+        periodicTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.refreshHelperStatus()
                 self?.refreshPermissions(animated: false)
             }
+        }
+    }
+
+    /// Unloads and removes the legacy v2.1 external LaunchAgent (`~/.local/bin/m14ttouch`)
+    /// so it does not conflict or double-emit touch events alongside the in-app driver.
+    private func cleanupLegacyLaunchAgent() {
+        let legacyStatus = LaunchAgentManager.helperStatus()
+        if legacyStatus.isInstalled || legacyStatus.isRunning {
+            try? LaunchAgentManager.stop()
+            try? LaunchAgentManager.remove()
+
+            let pkill = Process()
+            pkill.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
+            pkill.arguments = ["-x", "m14ttouch"]
+            try? pkill.run()
+            pkill.waitUntilExit()
         }
     }
 
@@ -110,143 +136,45 @@ public final class SettingsModel: ObservableObject {
         m14tDisplay != nil
     }
 
-    public var requiresDriverRestart: Bool {
-        guard isHelperRunning else { return false }
-        if let active = activeDriverConfig {
-            return preferences.requiresDriverRestart(comparedTo: active)
-        }
-        return preferences.requiresDriverRestart(comparedTo: initialLoadedPreferences)
-    }
-
-    private func ensureLocalHelperInstalled() {
-        guard let bundled = Bundle.main.resourceURL?.appendingPathComponent("m14ttouch"),
-              FileManager.default.isExecutableFile(atPath: bundled.path) else {
-            return
-        }
-
-        let localDir = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".local/bin", isDirectory: true)
-        let localBin = localDir.appendingPathComponent("m14ttouch")
-
-        if FileManager.default.isExecutableFile(atPath: localBin.path),
-           FileManager.default.contentsEqual(atPath: bundled.path, andPath: localBin.path) {
-            return
-        }
-
-        do {
-            try FileManager.default.createDirectory(at: localDir, withIntermediateDirectories: true)
-            if FileManager.default.fileExists(atPath: localBin.path) {
-                try FileManager.default.removeItem(at: localBin)
-            }
-            try FileManager.default.copyItem(at: bundled, to: localBin)
-            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: localBin.path)
-        } catch {
-            // Fall back to bundled helper if ~/.local/bin cannot be written
-        }
-    }
-
-    public var helperURL: URL {
-        let localBin = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".local/bin/m14ttouch")
-        if FileManager.default.isExecutableFile(atPath: localBin.path) {
-            return localBin
-        }
-
-        if let bundled = Bundle.main.resourceURL?.appendingPathComponent("m14ttouch"),
-           FileManager.default.isExecutableFile(atPath: bundled.path) {
-            return bundled
-        }
-
-        return Bundle.main.executableURL?
-            .deletingLastPathComponent()
-            .appendingPathComponent("m14ttouch")
-            ?? URL(fileURLWithPath: "/usr/local/bin/m14ttouch")
-    }
-
     public func refreshAll(animated: Bool = true) {
-        refreshHelperStatus()
+        let loginEnabled = (SMAppService.mainApp.status == .enabled)
+        if preferences.runAtLogin != loginEnabled {
+            preferences.runAtLogin = loginEnabled
+            lastAppliedPreferences.runAtLogin = loginEnabled
+        }
+        refreshDriverStatus()
         refreshPermissions(animated: animated)
         refreshDisplays()
     }
 
-    // CRITICAL ARCHITECTURAL INVARIANT — DO NOT MODIFY OR ROLLBACK:
-    // 1. NEVER import `ApplicationServices` or call `AXIsProcessTrusted()` / `AXIsProcessTrustedWithOptions()`
-    //    inside `M14tTouchApp`. Doing so causes macOS TCC to register `M14tTouch.app` itself in
-    //    System Settings → Accessibility and pop up false permission prompts for the GUI app.
-    // 2. NEVER spawn `m14ttouch --check-permissions` as a direct child `Process()` of `M14tTouch.app`.
-    //    macOS TCC sets the parent GUI app (`M14tTouch.app`) as the "responsible process" for direct
-    //    child processes, returning `M14tTouch.app`'s TCC status instead of `m14ttouch`'s status.
-    // 3. NEVER rely solely on reading cached `DaemonStateStore.load()` without a live probe, because
-    //    macOS `HIServices` caches `AXIsProcessTrusted()` inside long-running processes.
-    // 4. ALWAYS validate permissions via `LaunchAgentManager.probeBinaryPermissions(helperURL:)` /
-    //    `LaunchAgentManager.probeBinaryAccessibility(helperURL:)`, which runs a one-shot `launchd`
-    //    job (parent PID 1) so `tccd` evaluates the exact on-disk `m14ttouch` binary with zero
-    //    process-level cache staleness.
     public func refreshPermissions() {
         refreshPermissions(animated: true)
     }
 
     public func refreshPermissions(animated: Bool) {
-        if isPermissionProbeInFlight {
-            if animated {
-                isRefreshingPermissions = true
-            }
-            return
-        }
-
-        isPermissionProbeInFlight = true
         if animated {
             isRefreshingPermissions = true
         }
 
-        let targetHelperURL = helperURL
-        let wasAccessibilityGranted = accessibilityGranted
-        let wasInputMonitoringGranted = inputMonitoringGranted
-        let startTime = Date()
+        driver?.recheckPermissions()
+        let ax = AXIsProcessTrusted()
+        let im = (IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted)
 
-        Task.detached(priority: .userInitiated) {
-            let perms = LaunchAgentManager.probeBinaryPermissions(helperURL: targetHelperURL)
-            var status = LaunchAgentManager.helperStatus()
+        accessibilityGranted = ax
+        inputMonitoringGranted = im
+        refreshDriverStatus()
 
-            if status.isRunning && (perms.accessibility != wasAccessibilityGranted || perms.inputMonitoring != wasInputMonitoringGranted) {
-                try? LaunchAgentManager.restart()
-                status = LaunchAgentManager.helperStatus()
-            }
-
-            let shouldAnimate = await MainActor.run { [weak self] in
-                self?.isRefreshingPermissions ?? animated
-            }
-
-            if shouldAnimate {
-                let elapsed = Date().timeIntervalSince(startTime)
-                let minSpinDuration: TimeInterval = 0.5
-                if elapsed < minSpinDuration {
-                    try? await Task.sleep(nanoseconds: UInt64((minSpinDuration - elapsed) * 1_000_000_000))
-                }
-            }
-
-            let finalStatus = status
-            await MainActor.run { [weak self] in
-                guard let self else { return }
-                self.isHelperInstalled = finalStatus.isInstalled
-                self.isHelperRunning = finalStatus.isRunning
-                self.helperPID = finalStatus.pid
-                self.accessibilityGranted = perms.accessibility
-                self.inputMonitoringGranted = perms.inputMonitoring
-                self.isRefreshingPermissions = false
-                self.isPermissionProbeInFlight = false
+        if animated {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+                self?.isRefreshingPermissions = false
             }
         }
     }
 
-    public func refreshHelperStatus() {
-        let status = LaunchAgentManager.helperStatus()
-        isHelperInstalled = status.isInstalled
-        isHelperRunning = status.isRunning
-        helperPID = status.pid
-        if status.isRunning, let active = DaemonStateStore.load()?.activeConfig {
-            activeDriverConfig = active
-        }
+    public func refreshDriverStatus() {
+        let running = driver?.isRunning ?? false
+        isDriverRunning = running
+        driverPID = running ? Int(ProcessInfo.processInfo.processIdentifier) : nil
     }
 
     public func refreshDisplays() {
@@ -254,8 +182,11 @@ public final class SettingsModel: ObservableObject {
         displays = DisplayResolver.all()
         if let m14t = displays.first(where: { $0.isM14t }) {
             preferences.displayIndex = m14t.index
+            lastAppliedPreferences.displayIndex = m14t.index
         } else if !displays.contains(where: { $0.index == preferences.displayIndex }) {
-            preferences.displayIndex = displays.first?.index ?? 1
+            let fallback = displays.first?.index ?? 1
+            preferences.displayIndex = fallback
+            lastAppliedPreferences.displayIndex = fallback
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
             self?.isRefreshingDisplays = false
@@ -264,11 +195,57 @@ public final class SettingsModel: ObservableObject {
 
     // MARK: - Actions
 
+    /// Immediately applies preference edits to the in-process driver and login item,
+    /// debouncing JSON disk writes so slider drags remain butter-smooth.
+    public func handlePreferencesChanged() {
+        guard preferences != lastAppliedPreferences else { return }
+        let previous = lastAppliedPreferences
+        lastAppliedPreferences = preferences
+
+        if preferences.runAtLogin != previous.runAtLogin {
+            do {
+                try applyRunAtLogin()
+            } catch {
+                preferences.runAtLogin = previous.runAtLogin
+                lastAppliedPreferences.runAtLogin = previous.runAtLogin
+                statusMessage = "Login item error: \(error.localizedDescription)"
+                return
+            }
+        }
+
+        if preferences.requiresDriverRestart(comparedTo: previous) {
+            var config = preferences.touchConfig
+            config.promptForAccessibility = false
+            config.autoCalibrate = isCalibrating
+            driver?.updateConfig(config)
+        }
+
+        if preferences.displayResolutionPreset != previous.displayResolutionPreset,
+           preferences.displayResolutionPreset != .systemDefault {
+            applyDisplayResolution()
+        } else {
+            statusMessage = "Updated at \(timeFormatter.string(from: Date()))"
+        }
+
+        let snapshot = preferences
+        debouncedSaveTask?.cancel()
+        debouncedSaveTask = Task {
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            guard !Task.isCancelled else { return }
+            try? PreferencesStore.save(snapshot)
+        }
+    }
+
     public func save() {
         isSaving = true
         do {
             try PreferencesStore.save(preferences)
             try applyRunAtLogin()
+
+            var config = preferences.touchConfig
+            config.promptForAccessibility = false
+            config.autoCalibrate = isCalibrating
+            driver?.updateConfig(config)
 
             if preferences.displayResolutionPreset != .systemDefault {
                 _ = DisplayResolver.applyResolutionPreset(
@@ -279,9 +256,9 @@ public final class SettingsModel: ObservableObject {
                 refreshDisplays()
             }
 
-            statusMessage = "Settings saved at \(timeFormatter.string(from: Date()))"
+            statusMessage = "Settings saved & applied at \(timeFormatter.string(from: Date()))"
             saveSuccess = true
-            refreshHelperStatus()
+            refreshDriverStatus()
 
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
                 self?.saveSuccess = false
@@ -293,50 +270,53 @@ public final class SettingsModel: ObservableObject {
         }
     }
 
-    public func restartHelper() {
-        save()
-        activeDriverConfig = preferences.touchConfig
-        do {
-            try LaunchAgentManager.restart()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-                self?.refreshHelperStatus()
-                if let pid = self?.helperPID {
-                    self?.statusMessage = "Background driver restarted (PID: \(pid))"
-                } else {
-                    self?.statusMessage = self?.preferences.runAtLogin == true
-                        ? "Background driver restarted"
-                        : "Settings saved; enable Run at Login to manage LaunchAgent"
-                }
-            }
-        } catch {
-            statusMessage = "Restart failed: \(error.localizedDescription)"
+    public func startDriver(savePreferences: Bool = true) {
+        if savePreferences {
+            try? PreferencesStore.save(preferences)
         }
+
+        if let existing = driver, existing.isRunning {
+            refreshDriverStatus()
+            return
+        }
+
+        var config = preferences.touchConfig
+        config.promptForAccessibility = false
+
+        let newDriver = HIDTouchDriver(config: config)
+        newDriver.onLog = { message in
+            Self.appendDriverLog(message)
+        }
+        newDriver.onPermissionStateChanged = { [weak self] ax, im in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.accessibilityGranted = ax
+                self.inputMonitoringGranted = im
+            }
+        }
+
+        newDriver.start()
+        self.driver = newDriver
+        refreshDriverStatus()
+        statusMessage = "Touch driver active"
     }
 
-    public func startHelper() {
-        save()
-        activeDriverConfig = preferences.touchConfig
-        do {
-            try LaunchAgentManager.start(helperURL: helperURL)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-                self?.refreshHelperStatus()
-                self?.statusMessage = "Background driver started"
-            }
-        } catch {
-            statusMessage = "Could not start helper: \(error.localizedDescription)"
+    public func stopDriver() {
+        if isCalibrating {
+            stopCalibration()
         }
+        driver?.stop()
+        driver = nil
+        refreshDriverStatus()
+        statusMessage = "Touch driver stopped"
     }
 
-    public func stopHelper() {
-        do {
-            try LaunchAgentManager.stop()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                self?.refreshHelperStatus()
-                self?.statusMessage = "Background driver stopped"
-            }
-        } catch {
-            statusMessage = "Could not stop helper: \(error.localizedDescription)"
-        }
+    public func restartDriver() {
+        save()
+        driver?.stop()
+        driver = nil
+        startDriver(savePreferences: false)
+        statusMessage = "Touch driver restarted"
     }
 
     public func applyDisplayResolution() {
@@ -356,47 +336,44 @@ public final class SettingsModel: ObservableObject {
     }
 
     public func startCalibration() {
-        save()
-        stopCalibration()
-
-        let process = Process()
-        process.executableURL = helperURL
-        process.arguments = ["--auto-calibrate"]
-        process.standardInput = FileHandle.nullDevice
-
-        do {
-            try process.run()
-            calibrationProcess = process
-            isCalibrating = true
-            statusMessage = "Calibration active: Touch all four corners of the M14t, then click Stop"
-        } catch {
-            statusMessage = "Could not start calibration: \(error.localizedDescription)"
+        if driver == nil || !(driver?.isRunning ?? false) {
+            startDriver(savePreferences: true)
         }
+        driver?.setAutoCalibrate(true)
+        isCalibrating = true
+        statusMessage = "Calibration active: Touch all four corners of the M14t, then click Stop"
     }
 
     public func stopCalibration() {
-        guard let process = calibrationProcess else { return }
-        if process.isRunning {
-            process.terminate()
-        }
-        calibrationProcess = nil
+        guard isCalibrating else { return }
+        driver?.setAutoCalibrate(false)
         isCalibrating = false
-        statusMessage = "Calibration stopped"
+        statusMessage = "Calibration saved and stopped"
     }
 
     public func resetCalibration() {
         _ = CalibrationStore.reset()
+        if let driver {
+            var config = preferences.touchConfig
+            config.promptForAccessibility = false
+            driver.updateConfig(config)
+        }
         statusMessage = "Restored factory Lenovo M14t calibration (12372×6960)"
     }
 
-    // MARK: - Permission Handlers
+    // MARK: - Native Permission Handlers (M14tTouch.app)
 
-    // CRITICAL: Do NOT call `AXIsProcessTrustedWithOptions` or `IOHIDRequestAccess` here. Calling
-    // them from `M14tTouch.app` prompts macOS to authorize `M14tTouch.app` instead of `m14ttouch`.
     public func requestAccessibilityPermission() {
-        revealHelperInFinder()
-        openAccessibilitySettings()
-        statusMessage = "To authorize: drag 'm14ttouch' from Finder into System Settings → Accessibility (or toggle it off & on)"
+        let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
+        let trusted = AXIsProcessTrustedWithOptions(options)
+        accessibilityGranted = trusted
+        if !trusted {
+            openAccessibilitySettings()
+            statusMessage = "Enable M14tTouch in System Settings → Privacy & Security → Accessibility"
+        } else {
+            driver?.recheckPermissions()
+            statusMessage = "Accessibility permission granted"
+        }
     }
 
     public func openAccessibilitySettings() {
@@ -404,9 +381,15 @@ public final class SettingsModel: ObservableObject {
     }
 
     public func requestInputMonitoringPermission() {
-        revealHelperInFinder()
-        openInputMonitoringSettings()
-        statusMessage = "To authorize: drag 'm14ttouch' from Finder into System Settings → Input Monitoring (or toggle it off & on)"
+        let granted = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
+        inputMonitoringGranted = granted
+        if !granted {
+            openInputMonitoringSettings()
+            statusMessage = "Enable M14tTouch in System Settings → Privacy & Security → Input Monitoring"
+        } else {
+            driver?.recheckPermissions()
+            statusMessage = "Input Monitoring permission granted"
+        }
     }
 
     public func openInputMonitoringSettings() {
@@ -414,28 +397,41 @@ public final class SettingsModel: ObservableObject {
     }
 
     public func openLogFolder() {
-        let logDir = FileManager.default
-            .homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Logs/M14tTouch", isDirectory: true)
-        NSWorkspace.shared.open(logDir)
-    }
-
-    public func revealHelperInFinder() {
-        NSWorkspace.shared.activateFileViewerSelecting([helperURL])
+        try? FileManager.default.createDirectory(at: Self.logDirectoryURL, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(Self.logDirectoryURL)
     }
 
     private func applyRunAtLogin() throws {
+        let service = SMAppService.mainApp
         if preferences.runAtLogin {
-            try LaunchAgentManager.install(helperURL: helperURL)
-            try LaunchAgentManager.bootstrap()
+            if service.status != .enabled {
+                try service.register()
+            }
         } else {
-            try LaunchAgentManager.bootout()
-            try LaunchAgentManager.remove()
+            if service.status == .enabled {
+                try service.unregister()
+            }
         }
     }
 
     private func openSystemSettings(_ rawURL: String) {
         guard let url = URL(string: rawURL) else { return }
         NSWorkspace.shared.open(url)
+    }
+
+    private static func appendDriverLog(_ message: String) {
+        try? FileManager.default.createDirectory(at: logDirectoryURL, withIntermediateDirectories: true)
+        let timestamp = logDateFormatter.string(from: Date())
+        let line = "[\(timestamp)] \(message)\n"
+        guard let data = line.data(using: .utf8) else { return }
+
+        if FileManager.default.fileExists(atPath: logFileURL.path),
+           let handle = try? FileHandle(forWritingTo: logFileURL) {
+            _ = try? handle.seekToEnd()
+            try? handle.write(contentsOf: data)
+            try? handle.close()
+        } else {
+            try? data.write(to: logFileURL, options: .atomic)
+        }
     }
 }
