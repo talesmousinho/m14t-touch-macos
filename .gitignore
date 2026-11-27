@@ -17,3 +17,8 @@ xcuserdata/
 
 # Local calibration (user-specific, never commit)
 .m14ttouch.json
+
+# Agents
+.serena/
+.github/
+.agents/
