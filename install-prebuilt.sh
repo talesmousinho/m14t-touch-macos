@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 #
-# install-prebuilt.sh — Download prebuilt M14tTouch.app and m14ttouch binary driver
-# via curl (zero Gatekeeper quarantine warnings) and install to:
+# install-prebuilt.sh — Download prebuilt M14tTouch.app via curl
+# (zero Gatekeeper quarantine warnings) and install to:
 #   - /Applications/M14tTouch.app
-#   - ~/.local/bin/m14ttouch
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/talesmousinho/m14t-touch-macos/main/install-prebuilt.sh | bash
@@ -15,8 +14,6 @@ REPO_RAW_BASE="${REPO_RAW_BASE:-https://raw.githubusercontent.com/talesmousinho/
 DMG_URL="${DMG_URL:-${REPO_RAW_BASE}/.build/artifacts/M14tTouch-${APP_VERSION}.dmg}"
 
 APP_DEST="/Applications/M14tTouch.app"
-LOCAL_BIN_DIR="$HOME/.local/bin"
-LOCAL_BIN_DEST="$LOCAL_BIN_DIR/m14ttouch"
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/m14ttouch-install.XXXXXX")"
 TMP_DMG="$TMP_DIR/M14tTouch-${APP_VERSION}.dmg"
@@ -59,22 +56,8 @@ else
     sudo xattr -cr "$APP_DEST" 2>/dev/null || true
 fi
 
-echo "==> Installing m14ttouch binary driver to ${LOCAL_BIN_DEST}..."
-mkdir -p "$LOCAL_BIN_DIR"
-HELPER_SRC="$APP_DEST/Contents/Resources/m14ttouch"
-
-if [[ -f "$LOCAL_BIN_DEST" ]] && cmp -s "$HELPER_SRC" "$LOCAL_BIN_DEST"; then
-    chmod 755 "$LOCAL_BIN_DEST"
-else
-    rm -f "$LOCAL_BIN_DEST"
-    cp -f "$HELPER_SRC" "$LOCAL_BIN_DEST"
-    chmod 755 "$LOCAL_BIN_DEST"
-fi
-xattr -cr "$LOCAL_BIN_DEST" 2>/dev/null || true
-
 echo ""
-echo "✅ Installed M14tTouch.app       -> $APP_DEST"
-echo "✅ Installed m14ttouch driver    -> $LOCAL_BIN_DEST"
+echo "✅ Installed M14tTouch.app -> $APP_DEST"
 echo ""
 echo "👉 Next: In M14tTouch, grant Accessibility & Input Monitoring in System Settings."
 echo ""

@@ -11,7 +11,7 @@
 > ```bash
 > curl -fsSL https://raw.githubusercontent.com/talesmousinho/m14t-touch-macos/main/install-prebuilt.sh | bash
 > ```
-> *Installs **`/Applications/M14tTouch.app`** and **`~/.local/bin/m14ttouch`** with zero quarantine prompts, or **[💿 Download M14tTouch-2.1.0.dmg](https://raw.githubusercontent.com/talesmousinho/m14t-touch-macos/main/.build/artifacts/M14tTouch-2.1.0.dmg)** manually.*
+> *Installs **`/Applications/M14tTouch.app`** with zero quarantine prompts, or **[💿 Download M14tTouch-2.1.0.dmg](https://raw.githubusercontent.com/talesmousinho/m14t-touch-macos/main/.build/artifacts/M14tTouch-2.1.0.dmg)** manually.*
 
 </div>
 
@@ -34,8 +34,7 @@ Out of the box, macOS recognizes the **Lenovo ThinkVision M14t** video signal ov
 </div>
 
 * **Instant Hardware Detection:** Automatically identifies your Lenovo ThinkVision M14t via its hardware EDID (`0x30AE:0x62A3`) and displays live viewport & Retina HiDPI telemetry.
-* **Guided Permission Setup:** Grants the background daemon (`~/.local/bin/m14ttouch`) macOS Accessibility and Input Monitoring permissions. Built-in shortcuts reveal the binary in Finder and open both System Settings panels in one click.
-* **Persistent LaunchAgent Daemon:** Toggle **Start driver automatically at macOS login** to run silently in the background with zero Dock clutter and sub-millisecond latency.
+* **Menu Bar & Open at Login:** Closing the Settings window hides the Dock icon while keeping the touch & stylus driver active in the menu bar. Toggle **Open at Login** (`SMAppService`) to launch quietly when you sign in.
 * **4-Corner Hardware Calibration:** Built-in interactive calibration learns custom bezel bounds if your panel needs edge-to-edge fine-tuning, with instant factory reset (`12372×6960`).
 
 ---
@@ -101,7 +100,7 @@ To run **M14t Touch**, make sure your setup meets these requirements:
 | **Processor** | **Apple Silicon** (`M1` / `M2` / `M3` / `M4`) or **Intel** Mac with Thunderbolt / USB-C |
 | **Display Hardware** | **Lenovo ThinkVision M14t** (Gen 1 or Gen 2 with Wacom `0x2D1F:0x524C` digitizer) |
 | **Connection Cable** | **Full-featured USB-C cable** supporting **DisplayPort Alt-Mode + USB 2.0/3.0 Data**<br>*(⚠️ Charge-only USB-C cables carry power only and will not transmit video or touch data)* |
-| **macOS Permissions** | **Accessibility** and **Input Monitoring** permissions granted to the background driver (`~/.local/bin/m14ttouch`) |
+| **macOS Permissions** | **Accessibility** and **Input Monitoring** permissions granted to **M14tTouch** |
 
 > [!TIP]
 > **Hardware OSD Tip for Zero Ghosting:** Press the physical menu button on the side of your ThinkVision M14t and set **Overdrive** to **Normal**. Avoid *Extreme* (causes inverse white ghost coronas) or *Off* (increases pixel trail smearing).
@@ -113,27 +112,26 @@ To run **M14t Touch**, make sure your setup meets these requirements:
 ### Step 1 — Download & Install
 
 #### Option A — One-Line Terminal Install (Recommended — No Gatekeeper Popups)
-Run in **Terminal** to download and install both **`/Applications/M14tTouch.app`** and **`~/.local/bin/m14ttouch`** without browser quarantine warnings:
+Run in **Terminal** to download and install **`/Applications/M14tTouch.app`** without browser quarantine warnings:
 ```bash
 curl -fsSL https://raw.githubusercontent.com/talesmousinho/m14t-touch-macos/main/install-prebuilt.sh | bash
 ```
 
 #### Option B — Manual Disk Image (`.dmg`)
 1. Download **[M14tTouch-2.1.0.dmg](https://raw.githubusercontent.com/talesmousinho/m14t-touch-macos/main/.build/artifacts/M14tTouch-2.1.0.dmg)** and double-click to mount the disk image.
-2. Drag **M14tTouch.app** into your **Applications** folder *(and optionally run **M14tTouch-Driver.pkg** for the standalone CLI binary)*.
+2. Drag **M14tTouch.app** into your **Applications** folder.
 3. Clear the browser quarantine flag in Terminal and open **M14tTouch**:
    ```bash
-   xattr -cr /Applications/M14tTouch.app ~/.local/bin/m14ttouch
+   xattr -cr /Applications/M14tTouch.app
    ```
 
-### Step 2 — Authorize the Background Driver (One-Time Setup)
-macOS requires explicit **Accessibility** and **Input Monitoring** authorizations for the background driver binary (`~/.local/bin/m14ttouch`). Input Monitoring is required by macOS `IOKit` to read the ThinkVision M14t's composite USB HID digitizer interface, while Accessibility is required to synthesize pointer, stylus, and multi-touch gestures:
+### Step 2 — Authorize M14tTouch (One-Time Setup)
+macOS requires explicit **Accessibility** and **Input Monitoring** authorizations for **M14tTouch**. Input Monitoring is required by macOS `IOKit` to read the ThinkVision M14t's composite USB HID digitizer interface, while Accessibility is required to synthesize pointer, stylus, and multi-touch gestures:
 
 1. In **M14t Touch**, open the **Service & Permissions** tab.
-2. Click **1. Reveal Binary in Finder** (this selects `m14ttouch` in Finder).
-3. Click **2. Open Accessibility** and drag the highlighted `m14ttouch` binary into **System Settings → Privacy & Security → Accessibility** (switch **ON**).
-4. Click **3. Open Input Monitoring** and drag the highlighted `m14ttouch` binary into **System Settings → Privacy & Security → Input Monitoring** (switch **ON**).
-5. In **M14t Touch**, toggle **Start driver automatically at macOS login** to **ON** and click **Save**.
+2. Click **Grant Access** for **Accessibility** and enable **M14tTouch** in **System Settings → Privacy & Security → Accessibility**.
+3. Click **Grant Access** for **Input Monitoring** and enable **M14tTouch** in **System Settings → Privacy & Security → Input Monitoring**.
+4. Optionally toggle **Open at Login** to **ON** so M14tTouch starts quietly in the menu bar when you sign in. Closing the settings window keeps the driver running in the menu bar.
 
 ---
 
@@ -142,13 +140,12 @@ macOS requires explicit **Accessibility** and **Input Monitoring** authorization
 Prefer building from source or scripting display presets from the terminal? Only **Xcode Command Line Tools** (`swift 5.9+`) are required—zero external dependencies.
 
 ```bash
-# Clone and install the background daemon + LaunchAgent:
-./install.sh --autostart
-
-# Or build standalone artifacts (.app, binary-driver .pkg, and .dmg):
+# Build standalone app bundle and disk image:
 Scripts/build-app.sh  # -> .build/artifacts/M14tTouch.app
-Scripts/build-pkg.sh  # -> .build/artifacts/M14tTouch-Driver.pkg (binary driver only)
-Scripts/build-dmg.sh  # -> .build/artifacts/M14tTouch-2.1.0.dmg (bundles .app + M14tTouch-Driver.pkg)
+Scripts/build-dmg.sh  # -> .build/artifacts/M14tTouch-2.1.0.dmg
+
+# Or build and install the standalone headless CLI binary (`~/.local/bin/m14ttouch`):
+./install.sh --autostart
 ```
 
 <details>
