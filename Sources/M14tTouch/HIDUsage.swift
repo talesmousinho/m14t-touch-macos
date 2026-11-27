@@ -28,9 +28,11 @@ public enum HID {
     public enum ReportID {
         /// Legacy single-touch mouse emulation report (`0...32767`). Ignored in favor of native multi-touch.
         public static let mouseFallback: UInt8 = 0x01
+        /// Wacom vendor mode feature report (`0xFF11:0x00`, 2 bytes: `[0x02, mode]`).
+        public static let wacomModeFeature: UInt8 = 0x02
         /// Active Pen / Stylus report (`X: 0...30931`, `Y: 0...17399`, `Pressure: 0...4095`).
         public static let stylus: UInt8 = 0x06
-        /// Wacom vendor-defined Active Stylus report (`0xFF11:0x02`, same binary layout as `0x06`).
+        /// Wacom vendor-defined Active Stylus report (`0xFF11:0x02`, same binary layout as `0x06`, switches on page `0xFF11`).
         public static let stylusVendor: UInt8 = 0x0B
         /// Primary 5-slot Multi-Touch finger report (40 bytes, `X: 0...12372`, `Y: 0...6960`).
         public static let multiTouch: UInt8 = 0x0C

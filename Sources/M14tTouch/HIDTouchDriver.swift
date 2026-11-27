@@ -51,6 +51,12 @@ public final class HIDTouchDriver {
 
     private var fingerSlots: [FingerSlotKey: FingerSlotState] = [:]
     private var stylusState = StylusState()
+    private var reportParser = HIDReportParser()
+    private var pendingRawStylusSample: StylusSample?
+    private var rawReportBuffers: [UnsafeMutableRawPointer: UnsafeMutablePointer<UInt8>] = [:]
+    private let rawReportBufferSize = 64
+    private var lastStylusPacketTime: TimeInterval = -100
+    private var lastTouchOrStylusActivityTime: TimeInterval = -100
     private var hasSeenPrimaryReport0x0C = false
     private var frameFlushScheduled = false
     private var previousActiveFingerCount = 0
@@ -178,6 +184,11 @@ public final class HIDTouchDriver {
             IOHIDManagerClose(manager, IOOptionBits(kIOHIDOptionsTypeNone))
             self.manager = nil
         }
+        for (_, buf) in rawReportBuffers {
+            buf.deallocate()
+        }
+        rawReportBuffers.removeAll()
+        pendingRawStylusSample = nil
         isHidOpen = false
         isRunning = false
         fingerSlots.removeAll()
@@ -339,6 +350,11 @@ public final class HIDTouchDriver {
 
         log("🔌 Connected: \"\(name)\"  VID 0x\(hex(vendor))  PID 0x\(hex(product))  maxReport=\(maxInput)B")
 
+        if HID.Hardware.wacomVendorIDs.contains(vendor), maxInput >= 18 {
+            registerRawInputReportCallback(for: device)
+            ensureWacomStylusAndTouchMode(for: device)
+        }
+
         refreshTargetDisplay(logUpdate: true)
         resolveCalibration()
     }
@@ -346,10 +362,84 @@ public final class HIDTouchDriver {
     private func deviceRemoved(_ device: IOHIDDevice) {
         log("🔌 Touch device disconnected")
         let devPtr = Unmanaged.passUnretained(device).toOpaque()
+        if let buf = rawReportBuffers.removeValue(forKey: devPtr) {
+            buf.deallocate()
+        }
+        pendingRawStylusSample = nil
         fingerSlots = fingerSlots.filter { $0.key.device != devPtr }
         let releaseActions = gestureEngine.reset()
         emitter.execute(releaseActions)
         isTouchActive = false
+    }
+
+    private func registerRawInputReportCallback(for device: IOHIDDevice) {
+        let devPtr = Unmanaged.passUnretained(device).toOpaque()
+        guard rawReportBuffers[devPtr] == nil else { return }
+
+        let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: rawReportBufferSize)
+        buffer.initialize(repeating: 0, count: rawReportBufferSize)
+        rawReportBuffers[devPtr] = buffer
+
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        IOHIDDeviceRegisterInputReportCallback(
+            device,
+            buffer,
+            rawReportBufferSize,
+            { ctx, _, _, type, reportID, reportPtr, reportLength in
+                guard type == kIOHIDReportTypeInput, reportLength > 0 else { return }
+                HIDTouchDriver.from(ctx).handleRawInputReport(
+                    reportID: UInt8(truncatingIfNeeded: reportID),
+                    reportPtr: reportPtr,
+                    length: reportLength
+                )
+            },
+            context
+        )
+    }
+
+    /// Queries and wakes the Wacom M14t mode feature report (`0x02`) on connect so active pen
+    /// and multi-touch reporting remain active across sleep/wake and restarts.
+    private func ensureWacomStylusAndTouchMode(for device: IOHIDDevice) {
+        var modeBuf: [UInt8] = [HID.ReportID.wacomModeFeature, 0x00]
+        var len: CFIndex = modeBuf.count
+        let getRes = IOHIDDeviceGetReport(
+            device,
+            kIOHIDReportTypeFeature,
+            CFIndex(HID.ReportID.wacomModeFeature),
+            &modeBuf,
+            &len
+        )
+        if getRes == kIOReturnSuccess, len >= 2, config.debugMode {
+            log("🔧 Wacom Feature 0x02 mode=\(modeBuf[1])")
+        }
+    }
+
+    private func handleRawInputReport(reportID: UInt8, reportPtr: UnsafeMutablePointer<UInt8>, length: CFIndex) {
+        guard reportID == HID.ReportID.stylus || reportID == HID.ReportID.stylusVendor else {
+            return
+        }
+        var bytes = Array(UnsafeBufferPointer(start: reportPtr, count: length))
+        // Ensure leading byte is the reportID if IOKit stripped or preserved it
+        if bytes.first != reportID {
+            bytes.insert(reportID, at: 0)
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        if case let .stylus(sample) = reportParser.parse(bytes: bytes, timestamp: now) {
+            pendingRawStylusSample = sample
+            lastStylusPacketTime = now
+            if sample.inRange || sample.isTipTouching || sample.barrelSwitch || sample.isTopButtonActive {
+                lastTouchOrStylusActivityTime = now
+            }
+            if config.debugMode {
+                log("HID-RAW stylus report=0x\(String(format: "%02X", reportID)) tip=\(sample.tipSwitch) inRange=\(sample.inRange) eraser=\(sample.eraser) barrel=\(sample.barrelSwitch) top=\(sample.secondaryBarrelSwitch) x=\(Int(sample.rawX)) y=\(Int(sample.rawY)) p=\(String(format: "%.2f", sample.pressure))")
+            }
+            scheduleFrameFlush()
+        }
+    }
+
+    /// Returns `true` when `page` carries stylus switch flags (`0x000D` Digitizer or `0xFF11` Wacom Vendor).
+    public static func isStylusSwitchPage(_ page: UInt32) -> Bool {
+        page == HID.Page.digitizer.rawValue || page == HID.Page.wacomVendor.rawValue
     }
 
     // MARK: - Calibration Resolution
@@ -404,8 +494,18 @@ public final class HIDTouchDriver {
 
         let parent = IOHIDElementGetParent(element)
         let parentUsage = parent.map { IOHIDElementGetUsage($0) } ?? 0
-        if reportID == UInt32(HID.ReportID.stylus) || reportID == UInt32(HID.ReportID.stylusVendor) || parentUsage == HID.Digitizer.stylus.rawValue {
+        let isTouchReport = (reportID == UInt32(HID.ReportID.multiTouch) || reportID == UInt32(HID.ReportID.secondaryTouch))
+        if !isTouchReport && (
+            reportID == UInt32(HID.ReportID.stylus) ||
+            reportID == UInt32(HID.ReportID.stylusVendor) ||
+            parentUsage == HID.Digitizer.stylus.rawValue
+        ) {
+            let device = IOHIDElementGetDevice(element)
+            let devPtr = Unmanaged.passUnretained(device).toOpaque()
+            // If raw input report decoding is registered for this device, it already captures complete atomic 0x06/0x0B packets.
+            guard rawReportBuffers[devPtr] == nil else { return }
             updateStylusElement(page: page, usage: usage, intVal: intVal, logicalMax: logicalMax)
+            lastStylusPacketTime = ProcessInfo.processInfo.systemUptime
             scheduleFrameFlush()
             return
         }
@@ -454,36 +554,51 @@ public final class HIDTouchDriver {
     }
 
     private func updateStylusElement(page: UInt32, usage: UInt32, intVal: CFIndex, logicalMax: Double) {
+        if Self.isStylusSwitchPage(page) {
+            switch usage {
+            case HID.Digitizer.tipSwitch.rawValue:
+                stylusState.tipSwitch = (intVal != 0)
+                stylusState.dirty = true
+                return
+            case HID.Digitizer.barrelSwitch.rawValue:
+                stylusState.barrelSwitch = (intVal != 0)
+                stylusState.dirty = true
+                return
+            case HID.Digitizer.secondaryBarrelSwitch.rawValue:
+                stylusState.secondaryBarrelSwitch = (intVal != 0)
+                stylusState.dirty = true
+                return
+            case HID.Digitizer.eraser.rawValue:
+                stylusState.eraser = (intVal != 0)
+                stylusState.dirty = true
+                return
+            case HID.Digitizer.invert.rawValue:
+                stylusState.invert = (intVal != 0)
+                stylusState.dirty = true
+                return
+            case HID.Digitizer.inRange.rawValue:
+                stylusState.inRange = (intVal != 0)
+                stylusState.dirty = true
+                return
+            default:
+                break
+            }
+        }
+
         switch (page, usage) {
-        case (HID.Page.digitizer.rawValue, HID.Digitizer.tipSwitch.rawValue):
-            stylusState.tipSwitch = (intVal != 0)
-            stylusState.dirty = true
-        case (HID.Page.digitizer.rawValue, HID.Digitizer.barrelSwitch.rawValue):
-            stylusState.barrelSwitch = (intVal != 0)
-            stylusState.dirty = true
-        case (HID.Page.digitizer.rawValue, HID.Digitizer.secondaryBarrelSwitch.rawValue):
-            stylusState.secondaryBarrelSwitch = (intVal != 0)
-            stylusState.dirty = true
-        case (HID.Page.digitizer.rawValue, HID.Digitizer.eraser.rawValue):
-            stylusState.eraser = (intVal != 0)
-            stylusState.dirty = true
-        case (HID.Page.digitizer.rawValue, HID.Digitizer.invert.rawValue):
-            stylusState.invert = (intVal != 0)
-            stylusState.dirty = true
-        case (HID.Page.digitizer.rawValue, HID.Digitizer.inRange.rawValue):
-            stylusState.inRange = (intVal != 0)
-            stylusState.dirty = true
         case (HID.Page.digitizer.rawValue, HID.Digitizer.tipPressure.rawValue):
             stylusState.rawPressure = Double(intVal)
             if logicalMax > 0 { stylusState.maxPressure = logicalMax }
             stylusState.dirty = true
         case (HID.Page.digitizer.rawValue, HID.Digitizer.xTilt.rawValue):
             let scale = logicalMax > 0 ? logicalMax : 90.0
-            stylusState.tiltX = min(max(Double(intVal) / scale, -1.0), 1.0)
+            let signedDeg = (intVal > 127 && intVal <= 255) ? Double(Int8(bitPattern: UInt8(intVal))) : Double(intVal)
+            stylusState.tiltX = min(max(signedDeg / scale, -1.0), 1.0)
             stylusState.dirty = true
         case (HID.Page.digitizer.rawValue, HID.Digitizer.yTilt.rawValue):
             let scale = logicalMax > 0 ? logicalMax : 90.0
-            stylusState.tiltY = min(max(Double(intVal) / scale, -1.0), 1.0)
+            let signedDeg = (intVal > 127 && intVal <= 255) ? Double(Int8(bitPattern: UInt8(intVal))) : Double(intVal)
+            stylusState.tiltY = min(max(signedDeg / scale, -1.0), 1.0)
             stylusState.dirty = true
         case (HID.Page.genericDesktop.rawValue, HID.GenericDesktop.x.rawValue):
             stylusState.rawX = Double(intVal)
@@ -518,7 +633,18 @@ public final class HIDTouchDriver {
         }
 
         // 1. Flush Smart Pencil / Active Stylus if active
-        if stylusState.dirty {
+        if let rawSample = pendingRawStylusSample {
+            pendingRawStylusSample = nil
+            stylusState.dirty = false
+            flushStylusSample(rawSample)
+            if gestureEngine.isStylusInRange && config.palmRejectionWhileStylusInRange {
+                clearActiveFingerSlots()
+                return
+            }
+            if rawSample.inRange || rawSample.isTipTouching {
+                return
+            }
+        } else if stylusState.dirty {
             stylusState.dirty = false
             let u = stylusState.maxX > 0 ? stylusState.rawX / stylusState.maxX : 0
             let v = stylusState.maxY > 0 ? stylusState.rawY / stylusState.maxY : 0
@@ -538,16 +664,26 @@ public final class HIDTouchDriver {
                 timestamp: now
             )
             let screenPt = mapper.mapNormalized(u: u, v: v)
-            isTouchActive = sample.inRange || sample.isTipTouching
-            if isTouchActive {
-                recordTouchMovedCursorToExternal()
+            flushStylusSample(sample, overrideScreenPoint: screenPt)
+            if gestureEngine.isStylusInRange && config.palmRejectionWhileStylusInRange {
+                clearActiveFingerSlots()
+                return
             }
-            let actions = gestureEngine.processStylus(sample: sample, screenPoint: screenPt)
-            if config.debugMode, !actions.isEmpty {
-                log("✏️  stylus → \(actions)")
+            if sample.inRange || sample.isTipTouching {
+                return
             }
-            emitter.execute(actions)
-            return
+        }
+
+        // If Smart Pencil is currently hovering/writing and palm rejection is enabled, drop resting palm/finger slots.
+        if config.stylusEnabled && config.palmRejectionWhileStylusInRange && gestureEngine.isStylusInRange {
+            let timeoutActions = gestureEngine.checkTimeouts(now: now)
+            if !timeoutActions.isEmpty {
+                emitter.execute(timeoutActions)
+            }
+            if gestureEngine.isStylusInRange {
+                clearActiveFingerSlots()
+                return
+            }
         }
 
         // 2. Collect all active finger slots (keyed by their distinct Finger collection cookie 2..6)
@@ -569,8 +705,9 @@ public final class HIDTouchDriver {
 
         guard !activeMapped.isEmpty || previousActiveFingerCount > 0 else { return }
         previousActiveFingerCount = activeMapped.count
-        isTouchActive = !activeMapped.isEmpty
-        if isTouchActive {
+        isTouchActive = !activeMapped.isEmpty || gestureEngine.isStylusInRange
+        if !activeMapped.isEmpty {
+            lastTouchOrStylusActivityTime = now
             recordTouchMovedCursorToExternal()
         }
 
@@ -581,6 +718,32 @@ public final class HIDTouchDriver {
         emitter.execute(actions)
     }
 
+    private func flushStylusSample(_ sample: StylusSample, overrideScreenPoint: CGPoint? = nil) {
+        let screenPt = overrideScreenPoint ?? mapper.mapNormalized(u: sample.normalizedX, v: sample.normalizedY)
+        let stylusActive = sample.inRange || sample.isTipTouching || sample.barrelSwitch || sample.isTopButtonActive
+        if stylusActive {
+            lastTouchOrStylusActivityTime = sample.timestamp
+            recordTouchMovedCursorToExternal()
+        }
+        let actions = gestureEngine.processStylus(sample: sample, screenPoint: screenPt)
+        isTouchActive = gestureEngine.isStylusInRange || previousActiveFingerCount > 0
+        if !actions.isEmpty {
+            if config.debugMode {
+                log("✏️  stylus → \(actions)")
+            }
+            emitter.execute(actions)
+        }
+    }
+
+    private func clearActiveFingerSlots() {
+        for key in fingerSlots.keys {
+            fingerSlots[key]?.tipSwitch = false
+            fingerSlots[key]?.hasX = false
+            fingerSlots[key]?.hasY = false
+        }
+        previousActiveFingerCount = 0
+    }
+
     // MARK: - Hold Watchdog Timer
 
     private func startHoldWatchdog() {
@@ -588,12 +751,15 @@ public final class HIDTouchDriver {
         let timer = DispatchSource.makeTimerSource(queue: .main)
         timer.schedule(deadline: .now() + .milliseconds(40), repeating: .milliseconds(40))
         timer.setEventHandler { [weak self] in
-            guard let self, self.isTouchActive else { return }
+            guard let self, (self.isTouchActive || self.gestureEngine.isStylusInRange) else { return }
             let now = ProcessInfo.processInfo.systemUptime
             let actions = self.gestureEngine.checkTimeouts(now: now)
             if !actions.isEmpty {
                 self.log("⏱️  hold → \(actions)")
                 self.emitter.execute(actions)
+            }
+            if !self.gestureEngine.isStylusInRange && self.previousActiveFingerCount == 0 {
+                self.isTouchActive = false
             }
         }
         self.holdTimer = timer
@@ -626,7 +792,7 @@ public final class HIDTouchDriver {
             resolveCalibration()
         }
 
-        if newConfig.returnCursorToMainDisplay {
+        if newConfig.returnCursorToMainDisplay || newConfig.stylusEnabled {
             setupCursorAutoReturnTap()
         } else {
             tearDownCursorAutoReturnTap()
@@ -647,7 +813,7 @@ public final class HIDTouchDriver {
     }
 
     private func setupCursorAutoReturnTap() {
-        guard config.returnCursorToMainDisplay else {
+        guard config.returnCursorToMainDisplay || config.stylusEnabled else {
             tearDownCursorAutoReturnTap()
             return
         }
@@ -656,12 +822,17 @@ public final class HIDTouchDriver {
 
         let mask: CGEventMask = (1 << CGEventType.mouseMoved.rawValue) |
                                 (1 << CGEventType.leftMouseDown.rawValue) |
+                                (1 << CGEventType.leftMouseUp.rawValue) |
                                 (1 << CGEventType.rightMouseDown.rawValue) |
+                                (1 << CGEventType.rightMouseUp.rawValue) |
                                 (1 << CGEventType.otherMouseDown.rawValue) |
+                                (1 << CGEventType.otherMouseUp.rawValue) |
                                 (1 << CGEventType.scrollWheel.rawValue) |
                                 (1 << CGEventType.leftMouseDragged.rawValue) |
                                 (1 << CGEventType.rightMouseDragged.rawValue) |
-                                (1 << CGEventType.otherMouseDragged.rawValue)
+                                (1 << CGEventType.otherMouseDragged.rawValue) |
+                                (1 << CGEventType.tabletPointer.rawValue) |
+                                (1 << CGEventType.tabletProximity.rawValue)
 
         let context = Unmanaged.passUnretained(self).toOpaque()
 
@@ -679,7 +850,7 @@ public final class HIDTouchDriver {
         )
 
         guard let tap = tap else {
-            log("⚠️  Could not create cursor auto-return event tap (check Accessibility permission)")
+            log("⚠️  Could not create global pointer/tablet event tap (check Accessibility permission)")
             return
         }
 
@@ -688,7 +859,7 @@ public final class HIDTouchDriver {
         self.eventTapRunLoopSource = source
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .defaultMode)
         CGEvent.tapEnable(tap: tap, enable: true)
-        log("🔄 Pointer auto-return to main display enabled")
+        log("🔄 Native tablet filter & pointer tracking tap enabled")
     }
 
     private func tearDownCursorAutoReturnTap() {
@@ -716,17 +887,55 @@ public final class HIDTouchDriver {
             return Unmanaged.passUnretained(event)
         }
 
-        // Ignore synthetic events generated by our own driver
+        // Always pass synthetic events generated by our own M14t driver untouched.
         if event.getIntegerValueField(.eventSourceUserData) == MouseEmitter.syntheticEventUserData {
             return Unmanaged.passUnretained(event)
         }
 
-        // If touch or stylus is currently active, allow touch to proceed without interruption
-        guard !isTouchActive else {
+        let now = ProcessInfo.processInfo.systemUptime
+        let stylusRecentlyActive = config.stylusEnabled && (
+            gestureEngine.isStylusInRange || (now - lastStylusPacketTime) < 0.25
+        )
+        let mouseSubtype = event.getIntegerValueField(.mouseEventSubtype)
+        let isNativeTabletEvent =
+            type == .tabletPointer ||
+            type == .tabletProximity ||
+            mouseSubtype == 1 ||
+            mouseSubtype == 2
+
+        // Suppress macOS's built-in AppleUserHIDEventDriver events from the M14t Wacom digitizer,
+        // which otherwise jump the cursor to the Main Display (0,0) and fight our M14t mapping.
+        if config.stylusEnabled && (isNativeTabletEvent || (stylusRecentlyActive && type != .scrollWheel)) {
+            if isNativeTabletEvent {
+                let vid = Int(event.getIntegerValueField(.tabletProximityEventVendorID))
+                if vid == 0 || HID.Hardware.wacomVendorIDs.contains(vid) || stylusRecentlyActive {
+                    return nil
+                }
+            } else if stylusRecentlyActive {
+                return nil
+            }
+        }
+
+        guard config.returnCursorToMainDisplay else {
             return Unmanaged.passUnretained(event)
         }
 
-        // Only return if cursor was specifically moved to external display by touch
+        // Only consider mouse-down / move / drag / scroll for cursor auto-return (ignore trailing mouse-up).
+        switch type {
+        case .leftMouseUp, .rightMouseUp, .otherMouseUp, .tabletPointer, .tabletProximity:
+            return Unmanaged.passUnretained(event)
+        default:
+            break
+        }
+
+        // If touch or stylus is currently active (or just finished within 350ms), never warp back prematurely.
+        guard !isTouchActive,
+              !gestureEngine.isStylusInRange,
+              (now - lastTouchOrStylusActivityTime) >= 0.35 else {
+            return Unmanaged.passUnretained(event)
+        }
+
+        // Only return if cursor was specifically moved to external display by touch or Smart Pencil.
         guard cursorMovedByTouchToExternal else {
             return Unmanaged.passUnretained(event)
         }

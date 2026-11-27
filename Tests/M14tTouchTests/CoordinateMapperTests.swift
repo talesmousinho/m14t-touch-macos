@@ -172,6 +172,39 @@ final class HIDReportParserTests: XCTestCase {
         XCTAssertEqual(sample.normalizedY, 0.5, accuracy: 0.01)
         XCTAssertEqual(sample.pressure, 2048.0 / 4095.0, accuracy: 0.01)
     }
+
+    func testVendorStylusReport0x0BFull18ByteDecodingWithTiltAndButtons() {
+        var parser = HIDReportParser()
+        // ReportID 0x0B (Wacom vendor stylus), flags = Eraser (0x04) | Invert (0x08) | SecondaryBarrel (0x10) | InRange (0x20) = 0x3C
+        var packet = [UInt8](repeating: 0, count: 18)
+        packet[0] = 0x0B
+        packet[1] = 0x3C
+        let x: UInt16 = 30931
+        let y: UInt16 = 17399
+        let p: UInt16 = 4095
+        packet[2] = UInt8(x & 0xFF); packet[3] = UInt8(x >> 8)
+        packet[4] = UInt8(y & 0xFF); packet[5] = UInt8(y >> 8)
+        packet[6] = UInt8(p & 0xFF); packet[7] = UInt8(p >> 8)
+        packet[16] = UInt8(bitPattern: Int8(-45)) // -45 deg -> -0.5
+        packet[17] = UInt8(bitPattern: Int8(30))  // +30 deg -> +1/3
+
+        guard case let .stylus(sample) = parser.parse(bytes: packet, timestamp: 4.0) else {
+            return XCTFail("Expected .stylus for ReportID 0x0B")
+        }
+
+        XCTAssertFalse(sample.tipSwitch)
+        XCTAssertTrue(sample.eraser)
+        XCTAssertTrue(sample.invert)
+        XCTAssertTrue(sample.secondaryBarrelSwitch)
+        XCTAssertTrue(sample.inRange)
+        XCTAssertTrue(sample.isTipTouching)
+        XCTAssertTrue(sample.isTopButtonActive)
+        XCTAssertEqual(sample.normalizedX, 1.0, accuracy: 0.001)
+        XCTAssertEqual(sample.normalizedY, 1.0, accuracy: 0.001)
+        XCTAssertEqual(sample.pressure, 1.0, accuracy: 0.001)
+        XCTAssertEqual(sample.tiltX, -0.5, accuracy: 0.001)
+        XCTAssertEqual(sample.tiltY, 30.0 / 90.0, accuracy: 0.001)
+    }
 }
 
 final class GestureEngineTests: XCTestCase {
@@ -393,6 +426,7 @@ final class GestureEngineTests: XCTestCase {
 
     func testSmartPencilHoverPressureTiltAndBothBarrelButtons() {
         let engine = GestureEngine(config: TouchConfig(
+            oneFingerMode: .scrollAndHoldToSelect,
             barrelButtonAction: .rightClick,
             secondaryBarrelButtonAction: .eraser,
             palmRejectionWhileStylusInRange: true
@@ -418,18 +452,20 @@ final class GestureEngineTests: XCTestCase {
             ),
             screenPoint: pt1
         )
+        XCTAssertTrue(engine.isStylusInRange)
         XCTAssertEqual(hover, [
-            .moveCursor(to: pt1)
+            .tabletProximity(at: pt1, inRange: true, pointerType: .pen),
+            .stylusHover(to: pt1, tiltX: 0.25, tiltY: -0.5, pointerType: .pen)
         ])
 
-        // 2. Finger touch is processed smoothly
-        let fingerTouch = engine.processFrame(
+        // 2. Palm rejection: finger touch while Smart Pencil is in range is ignored
+        let palmTouch = engine.processFrame(
             contacts: [MappedContact(id: 1, point: CGPoint(x: 800, y: 800))],
             timestamp: 1.02
         )
-        XCTAssertFalse(fingerTouch.isEmpty, "Finger touch is not blocked")
+        XCTAssertTrue(palmTouch.isEmpty, "Palm touch must be rejected while Smart Pencil is in range")
 
-        // 3. Pen tip touches with 75% pressure -> leftMouseDown
+        // 3. Pen tip touches with 75% pressure -> stylusDown(.pen, clickCount: 1)
         let tipDown = engine.processStylus(
             sample: StylusSample(
                 tipSwitch: true,
@@ -448,10 +484,32 @@ final class GestureEngineTests: XCTestCase {
             screenPoint: pt1
         )
         XCTAssertEqual(tipDown, [
-            .leftMouseDown(at: pt1, clickCount: 1)
+            .stylusDown(at: pt1, pressure: 0.75, tiltX: 0.25, tiltY: -0.5, pointerType: .pen, clickCount: 1)
         ])
 
-        // 4. Pen tip lifts -> leftMouseUp
+        // 3b. Dragging pen tip emits stylusDragged with updated pressure & tilt
+        let tipDrag = engine.processStylus(
+            sample: StylusSample(
+                tipSwitch: true,
+                barrelSwitch: false,
+                secondaryBarrelSwitch: false,
+                eraser: false,
+                invert: false,
+                inRange: true,
+                rawX: 11000,
+                rawY: 5200,
+                pressure: 0.85,
+                tiltX: 0.30,
+                tiltY: -0.4,
+                timestamp: 1.07
+            ),
+            screenPoint: pt2
+        )
+        XCTAssertEqual(tipDrag, [
+            .stylusDragged(to: pt2, pressure: 0.85, tiltX: 0.30, tiltY: -0.4, pointerType: .pen)
+        ])
+
+        // 4. Pen tip lifts -> stylusUp(.pen, clickCount: 1)
         let tipUp = engine.processStylus(
             sample: StylusSample(
                 tipSwitch: false,
@@ -460,14 +518,14 @@ final class GestureEngineTests: XCTestCase {
                 eraser: false,
                 invert: false,
                 inRange: true,
-                rawX: 10000,
-                rawY: 5000,
+                rawX: 11000,
+                rawY: 5200,
                 pressure: 0,
                 timestamp: 1.10
             ),
-            screenPoint: pt1
+            screenPoint: pt2
         )
-        XCTAssertEqual(tipUp, [.leftMouseUp(at: pt1, clickCount: 1)])
+        XCTAssertEqual(tipUp, [.stylusUp(at: pt2, pointerType: .pen, clickCount: 1)])
 
         // 5. Bottom barrel button pressed -> rightMouseDown, released -> rightMouseUp
         let barrelDown = engine.processStylus(
@@ -478,14 +536,14 @@ final class GestureEngineTests: XCTestCase {
                 eraser: false,
                 invert: false,
                 inRange: true,
-                rawX: 10000,
-                rawY: 5000,
+                rawX: 11000,
+                rawY: 5200,
                 pressure: 0,
                 timestamp: 1.15
             ),
-            screenPoint: pt1
+            screenPoint: pt2
         )
-        XCTAssertEqual(barrelDown, [.rightMouseDown(at: pt1)])
+        XCTAssertEqual(barrelDown, [.rightMouseDown(at: pt2)])
 
         let barrelUp = engine.processStylus(
             sample: StylusSample(
@@ -495,16 +553,16 @@ final class GestureEngineTests: XCTestCase {
                 eraser: false,
                 invert: false,
                 inRange: true,
-                rawX: 10000,
-                rawY: 5000,
+                rawX: 11000,
+                rawY: 5200,
                 pressure: 0,
                 timestamp: 1.20
             ),
-            screenPoint: pt1
+            screenPoint: pt2
         )
-        XCTAssertEqual(barrelUp, [.rightMouseUp(at: pt1)])
+        XCTAssertEqual(barrelUp, [.rightMouseUp(at: pt2)])
 
-        // 6. Top barrel button held + tip touches (Wacom sets eraser=true, tipSwitch=false) -> draws
+        // 6. Top barrel button held + tip touches (Wacom sets eraser=true, tipSwitch=false) -> switches to .eraser and draws!
         let eraserDown = engine.processStylus(
             sample: StylusSample(
                 tipSwitch: false,
@@ -521,8 +579,93 @@ final class GestureEngineTests: XCTestCase {
             screenPoint: pt2
         )
         XCTAssertEqual(eraserDown, [
-            .leftMouseDown(at: pt2, clickCount: 1)
+            .tabletProximity(at: pt2, inRange: true, pointerType: .eraser),
+            .stylusDown(at: pt2, pressure: 0.9, tiltX: 0, tiltY: 0, pointerType: .eraser, clickCount: 1)
         ])
+    }
+
+    func testStylusEnteringRangeCancelsActiveOneFingerScrollAndAutoExpiresWithoutOutOfRangePacket() {
+        let engine = GestureEngine(config: TouchConfig(
+            oneFingerMode: .scrollAndHoldToSelect,
+            palmRejectionWhileStylusInRange: true
+        ))
+        let palmStart = CGPoint(x: 600, y: 500)
+        let palmMoved = CGPoint(x: 600, y: 530)
+        let penPt = CGPoint(x: 400, y: 300)
+
+        // Palm lands first and starts 1-finger scrolling
+        _ = engine.processFrame(contacts: [MappedContact(id: 1, point: palmStart)], timestamp: 2.00)
+        let scrollStart = engine.processFrame(contacts: [MappedContact(id: 1, point: palmMoved)], timestamp: 2.06)
+        XCTAssertEqual(scrollStart.count, 2)
+
+        // Smart Pencil enters hover range while palm is still resting -> cancels 1-finger scroll cleanly
+        let penHover = engine.processStylus(
+            sample: StylusSample(
+                tipSwitch: false,
+                barrelSwitch: false,
+                secondaryBarrelSwitch: false,
+                eraser: false,
+                invert: false,
+                inRange: true,
+                rawX: 10000,
+                rawY: 5000,
+                pressure: 0,
+                timestamp: 2.08
+            ),
+            screenPoint: penPt
+        )
+        XCTAssertEqual(penHover, [
+            .scroll(at: palmMoved, deltaX: 0, deltaY: 0, phase: .ended),
+            .tabletProximity(at: penPt, inRange: true, pointerType: .pen),
+            .stylusHover(to: penPt, tiltX: 0, tiltY: 0, pointerType: .pen)
+        ])
+
+        // Pen lifted quickly with NO trailing inRange=false packet; after >200ms finger touch must work again (no permanent latch!)
+        let afterExpiry = engine.processFrame(
+            contacts: [MappedContact(id: 2, point: palmStart)],
+            timestamp: 2.35
+        )
+        XCTAssertFalse(engine.isStylusInRange, "Stylus proximity must auto-expire when packets stop")
+        XCTAssertEqual(afterExpiry, [
+            .tabletProximity(at: penPt, inRange: false, pointerType: .pen),
+            .moveCursor(to: palmStart)
+        ])
+    }
+
+    func testSmartPencilDoubleTapEmitsClickCountTwoForUINavigation() {
+        let engine = GestureEngine()
+        let pt = CGPoint(x: 500, y: 400)
+
+        // Tap 1
+        _ = engine.processStylus(
+            sample: StylusSample(tipSwitch: true, barrelSwitch: false, eraser: false, invert: false, inRange: true, rawX: 10000, rawY: 5000, pressure: 0.5, timestamp: 5.00),
+            screenPoint: pt
+        )
+        let up1 = engine.processStylus(
+            sample: StylusSample(tipSwitch: false, barrelSwitch: false, eraser: false, invert: false, inRange: true, rawX: 10000, rawY: 5000, pressure: 0, timestamp: 5.05),
+            screenPoint: pt
+        )
+        XCTAssertEqual(up1, [.stylusUp(at: pt, pointerType: .pen, clickCount: 1)])
+
+        // Tap 2 within doubleTapMaxInterval at same spot -> clickCount == 2
+        let down2 = engine.processStylus(
+            sample: StylusSample(tipSwitch: true, barrelSwitch: false, eraser: false, invert: false, inRange: true, rawX: 10000, rawY: 5000, pressure: 0.6, timestamp: 5.18),
+            screenPoint: pt
+        )
+        XCTAssertEqual(down2, [
+            .stylusDown(at: pt, pressure: 0.6, tiltX: 0, tiltY: 0, pointerType: .pen, clickCount: 2)
+        ])
+        let up2 = engine.processStylus(
+            sample: StylusSample(tipSwitch: false, barrelSwitch: false, eraser: false, invert: false, inRange: true, rawX: 10000, rawY: 5000, pressure: 0, timestamp: 5.23),
+            screenPoint: pt
+        )
+        XCTAssertEqual(up2, [.stylusUp(at: pt, pointerType: .pen, clickCount: 2)])
+    }
+
+    func testVendorStylusSwitchPageAcceptedByDriverHelper() {
+        XCTAssertTrue(HIDTouchDriver.isStylusSwitchPage(HID.Page.digitizer.rawValue))
+        XCTAssertTrue(HIDTouchDriver.isStylusSwitchPage(HID.Page.wacomVendor.rawValue))
+        XCTAssertFalse(HIDTouchDriver.isStylusSwitchPage(HID.Page.genericDesktop.rawValue))
     }
 }
 

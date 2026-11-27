@@ -44,9 +44,9 @@ public enum GestureAction: Equatable, Sendable {
     case systemGesture(SystemTrackpadGesture)
     case tabletProximity(at: CGPoint, inRange: Bool, pointerType: StylusPointerType)
     case stylusHover(to: CGPoint, tiltX: Double, tiltY: Double, pointerType: StylusPointerType)
-    case stylusDown(at: CGPoint, pressure: Double, tiltX: Double, tiltY: Double, pointerType: StylusPointerType)
+    case stylusDown(at: CGPoint, pressure: Double, tiltX: Double, tiltY: Double, pointerType: StylusPointerType, clickCount: Int = 1)
     case stylusDragged(to: CGPoint, pressure: Double, tiltX: Double, tiltY: Double, pointerType: StylusPointerType)
-    case stylusUp(at: CGPoint, pointerType: StylusPointerType)
+    case stylusUp(at: CGPoint, pointerType: StylusPointerType, clickCount: Int = 1)
     case sendUndoShortcut
 }
 
@@ -122,12 +122,17 @@ public final class GestureEngine {
     public private(set) var isStylusInRange = false
     private var activeStylusPointerType: StylusPointerType = .pen
     private var isStylusTipDown = false
+    private var activeStylusClickCount: Int = 1
+    private var lastStylusTapTime: TimeInterval = -100
+    private var lastStylusTapPoint: CGPoint = .zero
+    private var consecutiveStylusTapCount: Int = 0
     private var isStylusRightDown = false
     private var isStylusMiddleDown = false
     private var wasBarrelPressed = false
     private var wasTopButtonPressed = false
     private var lastStylusPoint: CGPoint = .zero
-    private var lastStylusTimestamp: TimeInterval = 0
+    private var lastStylusTimestamp: TimeInterval = -100
+    private let stylusProximityTimeout: TimeInterval = 0.20
 
     // Threshold constants (in macOS screen points & seconds)
     private let tapMaxDuration: TimeInterval = 1.20
@@ -152,8 +157,19 @@ public final class GestureEngine {
     public func processFrame(contacts: [MappedContact], timestamp: TimeInterval) -> [GestureAction] {
         var actions: [GestureAction] = []
 
-        // First evaluate any time-based transitions up to `timestamp`.
-        actions.append(contentsOf: checkTimeouts(now: timestamp))
+        // Expire stale Smart Pencil proximity if pen left without sending a trailing out-of-range report.
+        actions.append(contentsOf: expireStylusIfStale(now: timestamp))
+
+        // Hardware/software palm rejection while Smart Pencil is actively hovering or writing on the glass.
+        if config.stylusEnabled && config.palmRejectionWhileStylusInRange && isStylusInRange {
+            if state != .idle {
+                actions.append(contentsOf: cancelFingerGestureForStylus())
+            }
+            return actions
+        }
+
+        // Evaluate any time-based finger transitions up to `timestamp`.
+        actions.append(contentsOf: checkFingerTimeouts(now: timestamp))
 
         let count = contacts.count
 
@@ -174,8 +190,39 @@ public final class GestureEngine {
         return actions
     }
 
-    /// Evaluates stationary hold timers (optional long-press right-click or hold-to-select in iPad scroll mode).
+    /// Evaluates stationary hold timers and auto-expires stale stylus proximity.
     public func checkTimeouts(now: TimeInterval) -> [GestureAction] {
+        var actions = expireStylusIfStale(now: now)
+        actions.append(contentsOf: checkFingerTimeouts(now: now))
+        return actions
+    }
+
+    private func expireStylusIfStale(now: TimeInterval) -> [GestureAction] {
+        guard isStylusInRange, (now - lastStylusTimestamp) > stylusProximityTimeout else {
+            return []
+        }
+        var actions: [GestureAction] = []
+        if isStylusTipDown {
+            isStylusTipDown = false
+            actions.append(.stylusUp(at: lastStylusPoint, pointerType: activeStylusPointerType, clickCount: activeStylusClickCount))
+            activeStylusClickCount = 1
+        }
+        if isStylusRightDown {
+            isStylusRightDown = false
+            actions.append(.rightMouseUp(at: lastStylusPoint))
+        }
+        if isStylusMiddleDown {
+            isStylusMiddleDown = false
+            actions.append(.middleMouseUp(at: lastStylusPoint))
+        }
+        isStylusInRange = false
+        wasBarrelPressed = false
+        wasTopButtonPressed = false
+        actions.append(.tabletProximity(at: lastStylusPoint, inRange: false, pointerType: activeStylusPointerType))
+        return actions
+    }
+
+    private func checkFingerTimeouts(now: TimeInterval) -> [GestureAction] {
         guard case let .oneFingerPending(id, startPoint, lastPoint, startTime, clickCount) = state else {
             return []
         }
@@ -202,8 +249,9 @@ public final class GestureEngine {
     public func reset() -> [GestureAction] {
         var actions = cancelFingerGestureForStylus()
         if isStylusTipDown {
-            actions.append(.leftMouseUp(at: lastStylusPoint, clickCount: 1))
+            actions.append(.stylusUp(at: lastStylusPoint, pointerType: activeStylusPointerType, clickCount: activeStylusClickCount))
             isStylusTipDown = false
+            activeStylusClickCount = 1
         }
         if isStylusRightDown {
             actions.append(.rightMouseUp(at: lastStylusPoint))
@@ -212,6 +260,10 @@ public final class GestureEngine {
         if isStylusMiddleDown {
             actions.append(.middleMouseUp(at: lastStylusPoint))
             isStylusMiddleDown = false
+        }
+        if isStylusInRange {
+            actions.append(.tabletProximity(at: lastStylusPoint, inRange: false, pointerType: activeStylusPointerType))
+            isStylusInRange = false
         }
         wasBarrelPressed = false
         wasTopButtonPressed = false
@@ -241,6 +293,7 @@ public final class GestureEngine {
     public func processStylus(sample: StylusSample, screenPoint: CGPoint) -> [GestureAction] {
         guard config.stylusEnabled else { return [] }
         var actions: [GestureAction] = []
+        let now = sample.timestamp > 0 ? sample.timestamp : ProcessInfo.processInfo.systemUptime
         lastStylusPoint = screenPoint
 
         let barrelActive = sample.barrelSwitch && config.barrelButtonAction != .disabled
@@ -251,7 +304,8 @@ public final class GestureEngine {
         if !anyActiveSignal {
             if isStylusTipDown {
                 isStylusTipDown = false
-                actions.append(.leftMouseUp(at: screenPoint, clickCount: 1))
+                actions.append(.stylusUp(at: screenPoint, pointerType: activeStylusPointerType, clickCount: activeStylusClickCount))
+                activeStylusClickCount = 1
             }
             if isStylusRightDown {
                 isStylusRightDown = false
@@ -261,12 +315,43 @@ public final class GestureEngine {
                 isStylusMiddleDown = false
                 actions.append(.middleMouseUp(at: screenPoint))
             }
+            if isStylusInRange {
+                isStylusInRange = false
+                actions.append(.tabletProximity(at: screenPoint, inRange: false, pointerType: activeStylusPointerType))
+            }
             wasBarrelPressed = false
             wasTopButtonPressed = false
             return actions
         }
 
-        // 2. Evaluate one-shot barrel button actions (Double-Click, Undo) on rising edge
+        lastStylusTimestamp = now
+
+        // Cancel any active finger touch/scroll when Smart Pencil enters range (palm rejection)
+        if config.palmRejectionWhileStylusInRange && state != .idle {
+            actions.append(contentsOf: cancelFingerGestureForStylus())
+        }
+
+        // 2. Determine whether the transducer is acting as a Pen tip or Tablet Eraser
+        let isEraserSelected =
+            (topButtonActive && config.secondaryBarrelButtonAction == .eraser) ||
+            (barrelActive && config.barrelButtonAction == .eraser)
+        let desiredPointerType: StylusPointerType = isEraserSelected ? .eraser : .pen
+
+        if !isStylusInRange {
+            isStylusInRange = true
+            activeStylusPointerType = desiredPointerType
+            actions.append(.tabletProximity(at: screenPoint, inRange: true, pointerType: desiredPointerType))
+        } else if desiredPointerType != activeStylusPointerType {
+            if isStylusTipDown {
+                isStylusTipDown = false
+                actions.append(.stylusUp(at: screenPoint, pointerType: activeStylusPointerType, clickCount: activeStylusClickCount))
+                activeStylusClickCount = 1
+            }
+            activeStylusPointerType = desiredPointerType
+            actions.append(.tabletProximity(at: screenPoint, inRange: true, pointerType: desiredPointerType))
+        }
+
+        // 3. Evaluate one-shot barrel button actions (Double-Click, Undo) on rising edge
         let barrelRisingEdge = barrelActive && !wasBarrelPressed
         let topRisingEdge = topButtonActive && !wasTopButtonPressed
         wasBarrelPressed = barrelActive
@@ -298,7 +383,7 @@ public final class GestureEngine {
             }
         }
 
-        // 3. Evaluate continuous held barrel button actions (Right-Click / Drag, Middle-Click / Drag)
+        // 4. Evaluate continuous held barrel button actions (Right-Click / Drag, Middle-Click / Drag)
         let wantsRightHold =
             (barrelActive && config.barrelButtonAction == .rightClick) ||
             (topButtonActive && config.secondaryBarrelButtonAction == .rightClick)
@@ -306,7 +391,8 @@ public final class GestureEngine {
         if wantsRightHold {
             if isStylusTipDown {
                 isStylusTipDown = false
-                actions.append(.leftMouseUp(at: screenPoint, clickCount: 1))
+                actions.append(.stylusUp(at: screenPoint, pointerType: activeStylusPointerType, clickCount: activeStylusClickCount))
+                activeStylusClickCount = 1
             }
             if !isStylusRightDown {
                 isStylusRightDown = true
@@ -328,7 +414,8 @@ public final class GestureEngine {
         if wantsMiddleHold {
             if isStylusTipDown {
                 isStylusTipDown = false
-                actions.append(.leftMouseUp(at: screenPoint, clickCount: 1))
+                actions.append(.stylusUp(at: screenPoint, pointerType: activeStylusPointerType, clickCount: activeStylusClickCount))
+                activeStylusClickCount = 1
             }
             if !isStylusMiddleDown {
                 isStylusMiddleDown = true
@@ -343,20 +430,58 @@ public final class GestureEngine {
             return actions
         }
 
-        // 4. Evaluate Pen Tip contact & pressure-sensitive drawing
+        // 5. Evaluate Pen Tip / Eraser Tip contact & pressure-sensitive drawing + UI multi-click
+        // Note: Wacom firmware sets `sample.eraser` instead of `sample.tipSwitch` when touching the glass with the top button held.
         let tipTouching = sample.isTipTouching
         let clampedPressure = max(sample.pressure, 0.1)
 
         if tipTouching && !isStylusTipDown {
             isStylusTipDown = true
-            actions.append(.leftMouseDown(at: screenPoint, clickCount: 1))
+            let nextClickCount: Int
+            if desiredPointerType == .pen,
+               (now - lastStylusTapTime) <= doubleTapMaxInterval,
+               hypot(screenPoint.x - lastStylusTapPoint.x, screenPoint.y - lastStylusTapPoint.y) <= doubleTapMaxDistance {
+                nextClickCount = (consecutiveStylusTapCount % 3) + 1
+            } else {
+                nextClickCount = 1
+            }
+            activeStylusClickCount = nextClickCount
+            lastStylusTapTime = now
+            lastStylusTapPoint = screenPoint
+            consecutiveStylusTapCount = nextClickCount
+
+            actions.append(.stylusDown(
+                at: screenPoint,
+                pressure: clampedPressure,
+                tiltX: sample.tiltX,
+                tiltY: sample.tiltY,
+                pointerType: desiredPointerType,
+                clickCount: nextClickCount
+            ))
         } else if tipTouching && isStylusTipDown {
-            actions.append(.leftMouseDragged(to: screenPoint, pressure: clampedPressure))
+            actions.append(.stylusDragged(
+                to: screenPoint,
+                pressure: clampedPressure,
+                tiltX: sample.tiltX,
+                tiltY: sample.tiltY,
+                pointerType: desiredPointerType
+            ))
         } else if !tipTouching && isStylusTipDown {
             isStylusTipDown = false
-            actions.append(.leftMouseUp(at: screenPoint, clickCount: 1))
+            let completedClickCount = activeStylusClickCount
+            activeStylusClickCount = 1
+            actions.append(.stylusUp(
+                at: screenPoint,
+                pointerType: desiredPointerType,
+                clickCount: completedClickCount
+            ))
         } else if sample.inRange {
-            actions.append(.moveCursor(to: screenPoint))
+            actions.append(.stylusHover(
+                to: screenPoint,
+                tiltX: sample.tiltX,
+                tiltY: sample.tiltY,
+                pointerType: desiredPointerType
+            ))
         }
 
         return actions

@@ -15,6 +15,7 @@ private func CGSGetSymbolicHotKeyValue(
 public final class MouseEmitter {
 
     private var activeClickCount: Int = 1
+    private var activeStylusClickCount: Int = 1
 
     // Inertial scroll momentum state
     private var lastScrollVelocityX: Double = 0
@@ -119,18 +120,21 @@ public final class MouseEmitter {
                 pressure: 0.0,
                 tiltX: tiltX,
                 tiltY: tiltY,
-                pointerType: pointerType
+                pointerType: pointerType,
+                clickCount: 0
             )
 
-        case let .stylusDown(point, pressure, tiltX, tiltY, pointerType):
+        case let .stylusDown(point, pressure, tiltX, tiltY, pointerType, clickCount):
             stopMomentum()
+            activeStylusClickCount = max(clickCount, 1)
             postStylusMouse(
                 type: .mouseMoved,
                 at: point,
                 pressure: 0.0,
                 tiltX: tiltX,
                 tiltY: tiltY,
-                pointerType: pointerType
+                pointerType: pointerType,
+                clickCount: 0
             )
             postStylusMouse(
                 type: .leftMouseDown,
@@ -138,7 +142,8 @@ public final class MouseEmitter {
                 pressure: pressure,
                 tiltX: tiltX,
                 tiltY: tiltY,
-                pointerType: pointerType
+                pointerType: pointerType,
+                clickCount: activeStylusClickCount
             )
 
         case let .stylusDragged(point, pressure, tiltX, tiltY, pointerType):
@@ -149,18 +154,22 @@ public final class MouseEmitter {
                 pressure: pressure,
                 tiltX: tiltX,
                 tiltY: tiltY,
-                pointerType: pointerType
+                pointerType: pointerType,
+                clickCount: activeStylusClickCount
             )
 
-        case let .stylusUp(point, pointerType):
+        case let .stylusUp(point, pointerType, clickCount):
+            let count = max(clickCount, activeStylusClickCount)
             postStylusMouse(
                 type: .leftMouseUp,
                 at: point,
                 pressure: 0.0,
                 tiltX: 0.0,
                 tiltY: 0.0,
-                pointerType: pointerType
+                pointerType: pointerType,
+                clickCount: count
             )
+            activeStylusClickCount = 1
 
         case .sendUndoShortcut:
             stopMomentum()
@@ -217,6 +226,7 @@ public final class MouseEmitter {
         event.type = .tabletProximity
         event.location = point
         event.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventUserData)
+        event.setIntegerValueField(.mouseEventSubtype, value: 2) // kCGEventMouseSubtypeTabletProximity
         event.setIntegerValueField(.tabletProximityEventEnterProximity, value: inRange ? 1 : 0)
         event.setIntegerValueField(.tabletProximityEventPointerType, value: Int64(pointerType.rawValue))
         event.setIntegerValueField(.tabletProximityEventVendorID, value: 0x056A) // Wacom
@@ -230,7 +240,8 @@ public final class MouseEmitter {
         pressure: Double,
         tiltX: Double,
         tiltY: Double,
-        pointerType: StylusPointerType
+        pointerType: StylusPointerType,
+        clickCount: Int
     ) {
         guard let event = CGEvent(
             mouseEventSource: nil,
@@ -241,11 +252,12 @@ public final class MouseEmitter {
             return
         }
 
-        // kCGEventMouseSubtypeTabletPoint = 1
+        // kCGEventMouseSubtypeTabletPoint = 1: standard mouse/drag event for Finder/UI,
+        // plus embedded tablet pressure, tilt, and pen/eraser pointer type for creative apps.
         event.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventUserData)
         event.setIntegerValueField(.mouseEventSubtype, value: 1)
-        if type == .leftMouseDown || type == .leftMouseUp || type == .leftMouseDragged {
-            event.setIntegerValueField(.mouseEventClickState, value: 1)
+        if clickCount > 0 {
+            event.setIntegerValueField(.mouseEventClickState, value: Int64(clickCount))
         }
         event.setDoubleValueField(.mouseEventPressure, value: pressure)
         event.setDoubleValueField(.tabletEventPointPressure, value: pressure)
