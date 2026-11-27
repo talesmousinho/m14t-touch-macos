@@ -127,16 +127,13 @@ public enum ParsedHIDReport: Equatable, Sendable {
 ///
 /// Handles:
 /// - `ReportID 0x0C` (40-byte 5-finger multi-touch packet, plus multi-packet continuation frames when >5 fingers touch)
-/// - `ReportID 0x20` (11-byte secondary interface single-slot touch packet)
+/// - `ReportID 0x20` (11-byte interface 1 Smart Pencil contact packet on `30931×17399` Wacom AES pen grid)
 /// - `ReportID 0x06` / `0x0B` (Active Wacom pen/stylus packet with 2 barrel buttons, 4096 pressure levels, and X/Y tilt)
 /// - `ReportID 0x01` (Ignored legacy mouse fallback packet)
 public struct HIDReportParser {
 
     private var expectedContactCount: Int = 0
     private var accumulatedContacts: [TouchContact] = []
-    /// Tracks active contacts across multi-slot reports where firmware reports one slot per packet (e.g. `0x20`).
-    private var singleSlotContacts: [Int: TouchContact] = [:]
-    private var hasSeenPrimaryMultiTouch: Bool = false
 
     public init() {}
 
@@ -145,12 +142,10 @@ public struct HIDReportParser {
 
         switch reportID {
         case HID.ReportID.multiTouch:
-            hasSeenPrimaryMultiTouch = true
             return parseMultiTouchReport0x0C(bytes: bytes, timestamp: timestamp)
 
-        case HID.ReportID.secondaryTouch:
-            guard !hasSeenPrimaryMultiTouch else { return .ignored }
-            return parseSecondaryTouchReport0x20(bytes: bytes, timestamp: timestamp)
+        case HID.ReportID.stylusTouch:
+            return parseStylusTouchReport0x20(bytes: bytes, timestamp: timestamp)
 
         case HID.ReportID.stylus, HID.ReportID.stylusVendor:
             return parseStylusReport0x06(bytes: bytes, timestamp: timestamp)
@@ -227,50 +222,40 @@ public struct HIDReportParser {
         return .ignored
     }
 
-    // MARK: - Report 0x20 (Secondary 1-Slot Multi-Touch, 11 bytes)
+    // MARK: - Report 0x20 (Interface 1 Smart Pencil Contact, 11 bytes, 30931×17399)
 
-    private mutating func parseSecondaryTouchReport0x20(bytes: [UInt8], timestamp: TimeInterval) -> ParsedHIDReport {
+    private func parseStylusTouchReport0x20(bytes: [UInt8], timestamp: TimeInterval) -> ParsedHIDReport {
         // Layout:
         // [0]: ReportID (0x20)
         // [1]: Padding
         // [2]: ContactCount (UInt8)
         // [3]: Flags (bit0 = TipSwitch, bit2 = Confidence)
         // [4]: ContactID (UInt8)
-        // [5..6]: X (UInt16 LE, 0...30931)
-        // [7..8]: Y (UInt16 LE, 0...17399)
+        // [5..6]: X (UInt16 LE, 0...30931 — Wacom AES pen grid)
+        // [7..8]: Y (UInt16 LE, 0...17399 — Wacom AES pen grid)
         // [9..10]: ScanTime (UInt16 LE)
-        guard bytes.count >= 11 else { return .ignored }
+        guard bytes.count >= 9 else { return .ignored }
 
-        let contactCount = Int(bytes[2])
         let flags = bytes[3]
         let tipSwitch = (flags & 0x01) != 0
-        let contactID = Int(bytes[4])
         let rawX = Double(Self.readUInt16LE(bytes, offset: 5))
         let rawY = Double(Self.readUInt16LE(bytes, offset: 7))
-        let scanTime = Self.readUInt16LE(bytes, offset: 9)
 
-        let contact = TouchContact(
-            id: contactID,
-            isTouching: tipSwitch,
-            isConfident: true,
+        let sample = StylusSample(
+            tipSwitch: tipSwitch,
+            barrelSwitch: false,
+            secondaryBarrelSwitch: false,
+            eraser: false,
+            invert: false,
+            inRange: tipSwitch,
             rawX: rawX,
             rawY: rawY,
-            maxX: HID.Hardware.penMaxX,
-            maxY: HID.Hardware.penMaxY
+            pressure: tipSwitch ? 0.65 : 0.0,
+            tiltX: 0.0,
+            tiltY: 0.0,
+            timestamp: timestamp
         )
-
-        if tipSwitch {
-            singleSlotContacts[contactID] = contact
-        } else {
-            singleSlotContacts.removeValue(forKey: contactID)
-        }
-
-        if contactCount == 0 && !tipSwitch {
-            singleSlotContacts.removeAll(keepingCapacity: true)
-        }
-
-        let active = Array(singleSlotContacts.values).sorted { $0.id < $1.id }
-        return .touchFrame(TouchFrame(contacts: active, scanTime: scanTime, timestamp: timestamp))
+        return .stylus(sample)
     }
 
     // MARK: - Report 0x06 / 0x0B (Active Stylus / Pen, >= 8 bytes)

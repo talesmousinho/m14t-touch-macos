@@ -9,7 +9,7 @@
 #
 set -euo pipefail
 
-APP_VERSION="${APP_VERSION:-2.1.1}"
+APP_VERSION="${APP_VERSION:-2.1.2}"
 REPO_RAW_BASE="${REPO_RAW_BASE:-https://raw.githubusercontent.com/talesmousinho/m14t-touch-macos/main}"
 DMG_URL="${DMG_URL:-${REPO_RAW_BASE}/.build/artifacts/M14tTouch-${APP_VERSION}.dmg}"
 

@@ -53,11 +53,10 @@ public final class HIDTouchDriver {
     private var stylusState = StylusState()
     private var reportParser = HIDReportParser()
     private var pendingRawStylusSample: StylusSample?
-    private var rawReportBuffers: [UnsafeMutableRawPointer: UnsafeMutablePointer<UInt8>] = [:]
-    private let rawReportBufferSize = 64
+    private var hasReceivedRawStylusReport = false
+    private var lastNativeStylusReportTime: TimeInterval = -100
     private var lastStylusPacketTime: TimeInterval = -100
     private var lastTouchOrStylusActivityTime: TimeInterval = -100
-    private var hasSeenPrimaryReport0x0C = false
     private var frameFlushScheduled = false
     private var previousActiveFingerCount = 0
     private var isTouchActive = false
@@ -129,7 +128,7 @@ public final class HIDTouchDriver {
 
     private func openHIDManager() {
         if let existing = self.manager {
-            IOHIDManagerUnscheduleFromRunLoop(existing, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
+            IOHIDManagerUnscheduleFromRunLoop(existing, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
             IOHIDManagerClose(existing, IOOptionBits(kIOHIDOptionsTypeNone))
             self.manager = nil
         }
@@ -152,11 +151,20 @@ public final class HIDTouchDriver {
             HIDTouchDriver.from(ctx).deviceRemoved(device)
         }, context)
 
+        IOHIDManagerRegisterInputReportCallback(manager, { ctx, _, _, type, reportID, reportPtr, reportLength in
+            guard type == kIOHIDReportTypeInput, reportLength > 0 else { return }
+            HIDTouchDriver.from(ctx).handleRawInputReport(
+                reportID: UInt8(truncatingIfNeeded: reportID),
+                reportPtr: reportPtr,
+                length: reportLength
+            )
+        }, context)
+
         IOHIDManagerRegisterInputValueCallback(manager, { ctx, _, _, value in
             HIDTouchDriver.from(ctx).handleInputValue(value)
         }, context)
 
-        IOHIDManagerScheduleWithRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
+        IOHIDManagerScheduleWithRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
 
         let result = IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeNone))
         if result == kIOReturnSuccess {
@@ -180,15 +188,12 @@ public final class HIDTouchDriver {
         displayObserver = nil
 
         if let manager {
-            IOHIDManagerUnscheduleFromRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
+            IOHIDManagerUnscheduleFromRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
             IOHIDManagerClose(manager, IOOptionBits(kIOHIDOptionsTypeNone))
             self.manager = nil
         }
-        for (_, buf) in rawReportBuffers {
-            buf.deallocate()
-        }
-        rawReportBuffers.removeAll()
         pendingRawStylusSample = nil
+        hasReceivedRawStylusReport = false
         isHidOpen = false
         isRunning = false
         fingerSlots.removeAll()
@@ -351,7 +356,6 @@ public final class HIDTouchDriver {
         log("🔌 Connected: \"\(name)\"  VID 0x\(hex(vendor))  PID 0x\(hex(product))  maxReport=\(maxInput)B")
 
         if HID.Hardware.wacomVendorIDs.contains(vendor), maxInput >= 18 {
-            registerRawInputReportCallback(for: device)
             ensureWacomStylusAndTouchMode(for: device)
         }
 
@@ -362,43 +366,16 @@ public final class HIDTouchDriver {
     private func deviceRemoved(_ device: IOHIDDevice) {
         log("🔌 Touch device disconnected")
         let devPtr = Unmanaged.passUnretained(device).toOpaque()
-        if let buf = rawReportBuffers.removeValue(forKey: devPtr) {
-            buf.deallocate()
-        }
         pendingRawStylusSample = nil
+        hasReceivedRawStylusReport = false
         fingerSlots = fingerSlots.filter { $0.key.device != devPtr }
         let releaseActions = gestureEngine.reset()
         emitter.execute(releaseActions)
         isTouchActive = false
     }
 
-    private func registerRawInputReportCallback(for device: IOHIDDevice) {
-        let devPtr = Unmanaged.passUnretained(device).toOpaque()
-        guard rawReportBuffers[devPtr] == nil else { return }
-
-        let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: rawReportBufferSize)
-        buffer.initialize(repeating: 0, count: rawReportBufferSize)
-        rawReportBuffers[devPtr] = buffer
-
-        let context = Unmanaged.passUnretained(self).toOpaque()
-        IOHIDDeviceRegisterInputReportCallback(
-            device,
-            buffer,
-            rawReportBufferSize,
-            { ctx, _, _, type, reportID, reportPtr, reportLength in
-                guard type == kIOHIDReportTypeInput, reportLength > 0 else { return }
-                HIDTouchDriver.from(ctx).handleRawInputReport(
-                    reportID: UInt8(truncatingIfNeeded: reportID),
-                    reportPtr: reportPtr,
-                    length: reportLength
-                )
-            },
-            context
-        )
-    }
-
-    /// Queries and wakes the Wacom M14t mode feature report (`0x02`) on connect so active pen
-    /// and multi-touch reporting remain active across sleep/wake and restarts.
+    /// Queries the Wacom M14t mode feature report (`0x02`) on connect so active pen
+    /// and multi-touch reporting remain awake across sleep/wake and restarts.
     private func ensureWacomStylusAndTouchMode(for device: IOHIDDevice) {
         var modeBuf: [UInt8] = [HID.ReportID.wacomModeFeature, 0x00]
         var len: CFIndex = modeBuf.count
@@ -415,16 +392,27 @@ public final class HIDTouchDriver {
     }
 
     private func handleRawInputReport(reportID: UInt8, reportPtr: UnsafeMutablePointer<UInt8>, length: CFIndex) {
-        guard reportID == HID.ReportID.stylus || reportID == HID.ReportID.stylusVendor else {
+        let isNativePenReport = (reportID == HID.ReportID.stylus || reportID == HID.ReportID.stylusVendor)
+        let isStylusTouchReport = (reportID == HID.ReportID.stylusTouch)
+        guard isNativePenReport || isStylusTouchReport else {
             return
         }
+
+        let now = ProcessInfo.processInfo.systemUptime
+        if isNativePenReport {
+            lastNativeStylusReportTime = now
+        } else if isStylusTouchReport && (now - lastNativeStylusReportTime) < 0.40 {
+            // Deduplicate interface 1 `0x20` packet when full 18-byte `0x06`/`0x0B` stylus stream is active.
+            return
+        }
+
         var bytes = Array(UnsafeBufferPointer(start: reportPtr, count: length))
-        // Ensure leading byte is the reportID if IOKit stripped or preserved it
         if bytes.first != reportID {
             bytes.insert(reportID, at: 0)
         }
-        let now = ProcessInfo.processInfo.systemUptime
+
         if case let .stylus(sample) = reportParser.parse(bytes: bytes, timestamp: now) {
+            hasReceivedRawStylusReport = true
             pendingRawStylusSample = sample
             lastStylusPacketTime = now
             if sample.inRange || sample.isTipTouching || sample.barrelSwitch || sample.isTopButtonActive {
@@ -477,12 +465,6 @@ public final class HIDTouchDriver {
             return
         }
 
-        if reportID == UInt32(HID.ReportID.multiTouch) {
-            hasSeenPrimaryReport0x0C = true
-        } else if reportID == UInt32(HID.ReportID.secondaryTouch) && hasSeenPrimaryReport0x0C {
-            return
-        }
-
         let page = IOHIDElementGetUsagePage(element)
         let usage = IOHIDElementGetUsage(element)
         let intVal = IOHIDValueGetIntegerValue(value)
@@ -494,18 +476,36 @@ public final class HIDTouchDriver {
 
         let parent = IOHIDElementGetParent(element)
         let parentUsage = parent.map { IOHIDElementGetUsage($0) } ?? 0
-        let isTouchReport = (reportID == UInt32(HID.ReportID.multiTouch) || reportID == UInt32(HID.ReportID.secondaryTouch))
-        if !isTouchReport && (
+        let isPrimaryFingerTouch = (reportID == UInt32(HID.ReportID.multiTouch))
+        let isStylusElement = !isPrimaryFingerTouch && (
             reportID == UInt32(HID.ReportID.stylus) ||
             reportID == UInt32(HID.ReportID.stylusVendor) ||
+            reportID == UInt32(HID.ReportID.stylusTouch) ||
             parentUsage == HID.Digitizer.stylus.rawValue
-        ) {
-            let device = IOHIDElementGetDevice(element)
-            let devPtr = Unmanaged.passUnretained(device).toOpaque()
-            // If raw input report decoding is registered for this device, it already captures complete atomic 0x06/0x0B packets.
-            guard rawReportBuffers[devPtr] == nil else { return }
+        )
+
+        if isStylusElement {
+            // `IOHIDManagerRegisterInputReportCallback` decodes complete atomic 0x06/0x0B/0x20 packets;
+            // keep element-level decoding only as a fallback if raw reports have not arrived.
+            guard !hasReceivedRawStylusReport else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            if reportID == UInt32(HID.ReportID.stylus) || reportID == UInt32(HID.ReportID.stylusVendor) {
+                lastNativeStylusReportTime = now
+            } else if reportID == UInt32(HID.ReportID.stylusTouch) {
+                guard (now - lastNativeStylusReportTime) >= 0.40 else { return }
+                if Self.isStylusSwitchPage(page) && usage == HID.Digitizer.tipSwitch.rawValue {
+                    let touching = (intVal != 0)
+                    stylusState.tipSwitch = touching
+                    stylusState.inRange = touching
+                    stylusState.rawPressure = touching ? stylusState.maxPressure * 0.65 : 0
+                    stylusState.dirty = true
+                    lastStylusPacketTime = now
+                    scheduleFrameFlush()
+                    return
+                }
+            }
             updateStylusElement(page: page, usage: usage, intVal: intVal, logicalMax: logicalMax)
-            lastStylusPacketTime = ProcessInfo.processInfo.systemUptime
+            lastStylusPacketTime = now
             scheduleFrameFlush()
             return
         }
@@ -617,7 +617,7 @@ public final class HIDTouchDriver {
         guard !frameFlushScheduled else { return }
         frameFlushScheduled = true
 
-        CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue) { [weak self] in
+        CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) { [weak self] in
             guard let self else { return }
             self.frameFlushScheduled = false
             self.flushCoalescedFrame()
@@ -728,7 +728,11 @@ public final class HIDTouchDriver {
         let actions = gestureEngine.processStylus(sample: sample, screenPoint: screenPt)
         isTouchActive = gestureEngine.isStylusInRange || previousActiveFingerCount > 0
         if !actions.isEmpty {
-            if config.debugMode {
+            let hasNonHoverAction = actions.contains { action in
+                if case .stylusHover = action { return false }
+                return true
+            }
+            if config.debugMode || hasNonHoverAction {
                 log("✏️  stylus → \(actions)")
             }
             emitter.execute(actions)
@@ -857,7 +861,7 @@ public final class HIDTouchDriver {
         self.eventTap = tap
         let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
         self.eventTapRunLoopSource = source
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .defaultMode)
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         CGEvent.tapEnable(tap: tap, enable: true)
         log("🔄 Native tablet filter & pointer tracking tap enabled")
     }
@@ -866,7 +870,7 @@ public final class HIDTouchDriver {
         if let tap = eventTap {
             CGEvent.tapEnable(tap: tap, enable: false)
             if let source = eventTapRunLoopSource {
-                CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .defaultMode)
+                CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
                 self.eventTapRunLoopSource = nil
             }
             self.eventTap = nil

@@ -122,6 +122,9 @@ public final class GestureEngine {
     public private(set) var isStylusInRange = false
     private var activeStylusPointerType: StylusPointerType = .pen
     private var isStylusTipDown = false
+    private var stylusDownPoint: CGPoint = .zero
+    private var stylusHasMovedPastDeadzone = false
+    private let stylusDragDeadzone: Double = 1.5
     private var activeStylusClickCount: Int = 1
     private var lastStylusTapTime: TimeInterval = -100
     private var lastStylusTapPoint: CGPoint = .zero
@@ -294,30 +297,40 @@ public final class GestureEngine {
         guard config.stylusEnabled else { return [] }
         var actions: [GestureAction] = []
         let now = sample.timestamp > 0 ? sample.timestamp : ProcessInfo.processInfo.systemUptime
-        lastStylusPoint = screenPoint
 
         let barrelActive = sample.barrelSwitch && config.barrelButtonAction != .disabled
         let topButtonActive = sample.isTopButtonActive && config.secondaryBarrelButtonAction != .disabled
         let anyActiveSignal = sample.inRange || sample.isTipTouching || barrelActive || topButtonActive
 
-        // 1. Handle pen leaving digitizer proximity range
+        // Preserve last valid stylus point if a departure/lift packet reports zeroed raw coordinates.
+        let effectivePoint: CGPoint
+        if !anyActiveSignal && sample.rawX == 0 && sample.rawY == 0 && lastStylusPoint != .zero {
+            effectivePoint = lastStylusPoint
+        } else {
+            effectivePoint = screenPoint
+            lastStylusPoint = screenPoint
+        }
+
+        // 1. Handle pen leaving digitizer proximity range (or lifting on 0x20)
         if !anyActiveSignal {
             if isStylusTipDown {
                 isStylusTipDown = false
-                actions.append(.stylusUp(at: screenPoint, pointerType: activeStylusPointerType, clickCount: activeStylusClickCount))
+                let releasePoint = stylusHasMovedPastDeadzone ? effectivePoint : stylusDownPoint
+                stylusHasMovedPastDeadzone = false
+                actions.append(.stylusUp(at: releasePoint, pointerType: activeStylusPointerType, clickCount: activeStylusClickCount))
                 activeStylusClickCount = 1
             }
             if isStylusRightDown {
                 isStylusRightDown = false
-                actions.append(.rightMouseUp(at: screenPoint))
+                actions.append(.rightMouseUp(at: effectivePoint))
             }
             if isStylusMiddleDown {
                 isStylusMiddleDown = false
-                actions.append(.middleMouseUp(at: screenPoint))
+                actions.append(.middleMouseUp(at: effectivePoint))
             }
             if isStylusInRange {
                 isStylusInRange = false
-                actions.append(.tabletProximity(at: screenPoint, inRange: false, pointerType: activeStylusPointerType))
+                actions.append(.tabletProximity(at: effectivePoint, inRange: false, pointerType: activeStylusPointerType))
             }
             wasBarrelPressed = false
             wasTopButtonPressed = false
@@ -340,15 +353,17 @@ public final class GestureEngine {
         if !isStylusInRange {
             isStylusInRange = true
             activeStylusPointerType = desiredPointerType
-            actions.append(.tabletProximity(at: screenPoint, inRange: true, pointerType: desiredPointerType))
+            actions.append(.tabletProximity(at: effectivePoint, inRange: true, pointerType: desiredPointerType))
         } else if desiredPointerType != activeStylusPointerType {
             if isStylusTipDown {
                 isStylusTipDown = false
-                actions.append(.stylusUp(at: screenPoint, pointerType: activeStylusPointerType, clickCount: activeStylusClickCount))
+                let releasePoint = stylusHasMovedPastDeadzone ? effectivePoint : stylusDownPoint
+                stylusHasMovedPastDeadzone = false
+                actions.append(.stylusUp(at: releasePoint, pointerType: activeStylusPointerType, clickCount: activeStylusClickCount))
                 activeStylusClickCount = 1
             }
             activeStylusPointerType = desiredPointerType
-            actions.append(.tabletProximity(at: screenPoint, inRange: true, pointerType: desiredPointerType))
+            actions.append(.tabletProximity(at: effectivePoint, inRange: true, pointerType: desiredPointerType))
         }
 
         // 3. Evaluate one-shot barrel button actions (Double-Click, Undo) on rising edge
@@ -360,7 +375,7 @@ public final class GestureEngine {
         if barrelRisingEdge {
             switch config.barrelButtonAction {
             case .doubleClick:
-                actions.append(.leftClick(at: screenPoint, clickCount: 2))
+                actions.append(.leftClick(at: effectivePoint, clickCount: 2))
                 return actions
             case .undo:
                 actions.append(.sendUndoShortcut)
@@ -373,7 +388,7 @@ public final class GestureEngine {
         if topRisingEdge {
             switch config.secondaryBarrelButtonAction {
             case .doubleClick:
-                actions.append(.leftClick(at: screenPoint, clickCount: 2))
+                actions.append(.leftClick(at: effectivePoint, clickCount: 2))
                 return actions
             case .undo:
                 actions.append(.sendUndoShortcut)
@@ -391,19 +406,20 @@ public final class GestureEngine {
         if wantsRightHold {
             if isStylusTipDown {
                 isStylusTipDown = false
-                actions.append(.stylusUp(at: screenPoint, pointerType: activeStylusPointerType, clickCount: activeStylusClickCount))
+                stylusHasMovedPastDeadzone = false
+                actions.append(.stylusUp(at: effectivePoint, pointerType: activeStylusPointerType, clickCount: activeStylusClickCount))
                 activeStylusClickCount = 1
             }
             if !isStylusRightDown {
                 isStylusRightDown = true
-                actions.append(.rightMouseDown(at: screenPoint))
+                actions.append(.rightMouseDown(at: effectivePoint))
             } else {
-                actions.append(.rightMouseDragged(to: screenPoint))
+                actions.append(.rightMouseDragged(to: effectivePoint))
             }
             return actions
         } else if isStylusRightDown {
             isStylusRightDown = false
-            actions.append(.rightMouseUp(at: screenPoint))
+            actions.append(.rightMouseUp(at: effectivePoint))
             return actions
         }
 
@@ -414,19 +430,20 @@ public final class GestureEngine {
         if wantsMiddleHold {
             if isStylusTipDown {
                 isStylusTipDown = false
-                actions.append(.stylusUp(at: screenPoint, pointerType: activeStylusPointerType, clickCount: activeStylusClickCount))
+                stylusHasMovedPastDeadzone = false
+                actions.append(.stylusUp(at: effectivePoint, pointerType: activeStylusPointerType, clickCount: activeStylusClickCount))
                 activeStylusClickCount = 1
             }
             if !isStylusMiddleDown {
                 isStylusMiddleDown = true
-                actions.append(.middleMouseDown(at: screenPoint))
+                actions.append(.middleMouseDown(at: effectivePoint))
             } else {
-                actions.append(.middleMouseDragged(to: screenPoint))
+                actions.append(.middleMouseDragged(to: effectivePoint))
             }
             return actions
         } else if isStylusMiddleDown {
             isStylusMiddleDown = false
-            actions.append(.middleMouseUp(at: screenPoint))
+            actions.append(.middleMouseUp(at: effectivePoint))
             return actions
         }
 
@@ -437,21 +454,23 @@ public final class GestureEngine {
 
         if tipTouching && !isStylusTipDown {
             isStylusTipDown = true
+            stylusDownPoint = effectivePoint
+            stylusHasMovedPastDeadzone = false
             let nextClickCount: Int
             if desiredPointerType == .pen,
                (now - lastStylusTapTime) <= doubleTapMaxInterval,
-               hypot(screenPoint.x - lastStylusTapPoint.x, screenPoint.y - lastStylusTapPoint.y) <= doubleTapMaxDistance {
+               hypot(effectivePoint.x - lastStylusTapPoint.x, effectivePoint.y - lastStylusTapPoint.y) <= doubleTapMaxDistance {
                 nextClickCount = (consecutiveStylusTapCount % 3) + 1
             } else {
                 nextClickCount = 1
             }
             activeStylusClickCount = nextClickCount
             lastStylusTapTime = now
-            lastStylusTapPoint = screenPoint
+            lastStylusTapPoint = effectivePoint
             consecutiveStylusTapCount = nextClickCount
 
             actions.append(.stylusDown(
-                at: screenPoint,
+                at: effectivePoint,
                 pressure: clampedPressure,
                 tiltX: sample.tiltX,
                 tiltY: sample.tiltY,
@@ -459,8 +478,15 @@ public final class GestureEngine {
                 clickCount: nextClickCount
             ))
         } else if tipTouching && isStylusTipDown {
+            if !stylusHasMovedPastDeadzone {
+                let dist = hypot(effectivePoint.x - stylusDownPoint.x, effectivePoint.y - stylusDownPoint.y)
+                guard dist >= stylusDragDeadzone else {
+                    return actions
+                }
+                stylusHasMovedPastDeadzone = true
+            }
             actions.append(.stylusDragged(
-                to: screenPoint,
+                to: effectivePoint,
                 pressure: clampedPressure,
                 tiltX: sample.tiltX,
                 tiltY: sample.tiltY,
@@ -468,16 +494,18 @@ public final class GestureEngine {
             ))
         } else if !tipTouching && isStylusTipDown {
             isStylusTipDown = false
+            let releasePoint = stylusHasMovedPastDeadzone ? effectivePoint : stylusDownPoint
+            stylusHasMovedPastDeadzone = false
             let completedClickCount = activeStylusClickCount
             activeStylusClickCount = 1
             actions.append(.stylusUp(
-                at: screenPoint,
+                at: releasePoint,
                 pointerType: desiredPointerType,
                 clickCount: completedClickCount
             ))
         } else if sample.inRange {
             actions.append(.stylusHover(
-                to: screenPoint,
+                to: effectivePoint,
                 tiltX: sample.tiltX,
                 tiltY: sample.tiltY,
                 pointerType: desiredPointerType

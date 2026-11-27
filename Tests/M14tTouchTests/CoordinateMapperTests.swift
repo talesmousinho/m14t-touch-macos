@@ -205,6 +205,56 @@ final class HIDReportParserTests: XCTestCase {
         XCTAssertEqual(sample.tiltX, -0.5, accuracy: 0.001)
         XCTAssertEqual(sample.tiltY, 30.0 / 90.0, accuracy: 0.001)
     }
+
+    func testReport0x20SmartPencilWorksAfterHandTouch0x0CAndDecodesAsStylus() {
+        var parser = HIDReportParser()
+
+        // 1. Hand touch on primary 5-finger interface (ReportID 0x0C, 12372x6960)
+        let handPacket = buildReport0x0C(
+            contactCount: 1,
+            slots: [(tip: true, id: 1, x: 6186, y: 3480)]
+        )
+        guard case .touchFrame = parser.parse(bytes: handPacket, timestamp: 1.0) else {
+            return XCTFail("Expected .touchFrame for 0x0C")
+        }
+
+        // 2. Smart Pencil touches on interface 1 (ReportID 0x20, 30931x17399) AFTER hand touch:
+        // must NOT be ignored, and must decode as .stylus so it draws instead of scrolling!
+        let penX: UInt16 = 15465
+        let penY: UInt16 = 8700
+        let penPacketDown: [UInt8] = [
+            0x20,
+            0x00,
+            0x01, // ContactCount = 1
+            0x05, // TipSwitch (0x01) | Confidence (0x04)
+            0x01, // ContactID
+            UInt8(penX & 0xFF), UInt8(penX >> 8),
+            UInt8(penY & 0xFF), UInt8(penY >> 8),
+            0x64, 0x00
+        ]
+
+        guard case let .stylus(downSample) = parser.parse(bytes: penPacketDown, timestamp: 2.0) else {
+            return XCTFail("ReportID 0x20 must decode as .stylus even after ReportID 0x0C hand touch")
+        }
+        XCTAssertTrue(downSample.tipSwitch)
+        XCTAssertTrue(downSample.inRange)
+        XCTAssertEqual(downSample.normalizedX, Double(penX) / 30931.0, accuracy: 0.001)
+        XCTAssertEqual(downSample.normalizedY, Double(penY) / 17399.0, accuracy: 0.001)
+        XCTAssertGreaterThan(downSample.pressure, 0.5)
+
+        // 3. Smart Pencil lifts on ReportID 0x20
+        let penPacketUp: [UInt8] = [
+            0x20, 0x00, 0x00, 0x00, 0x01,
+            UInt8(penX & 0xFF), UInt8(penX >> 8),
+            UInt8(penY & 0xFF), UInt8(penY >> 8),
+            0x65, 0x00
+        ]
+        guard case let .stylus(upSample) = parser.parse(bytes: penPacketUp, timestamp: 2.1) else {
+            return XCTFail("ReportID 0x20 lift must decode as .stylus")
+        }
+        XCTAssertFalse(upSample.tipSwitch)
+        XCTAssertFalse(upSample.inRange)
+    }
 }
 
 final class GestureEngineTests: XCTestCase {
@@ -666,6 +716,57 @@ final class GestureEngineTests: XCTestCase {
         XCTAssertTrue(HIDTouchDriver.isStylusSwitchPage(HID.Page.digitizer.rawValue))
         XCTAssertTrue(HIDTouchDriver.isStylusSwitchPage(HID.Page.wacomVendor.rawValue))
         XCTAssertFalse(HIDTouchDriver.isStylusSwitchPage(HID.Page.genericDesktop.rawValue))
+    }
+
+    func testSmartPencilDrawsInPreviewEvenWhenOneFingerModeIsScrollAndLiftHasZeroCoords() {
+        let engine = GestureEngine(config: TouchConfig(
+            oneFingerMode: .scrollAndHoldToSelect,
+            palmRejectionWhileStylusInRange: true
+        ))
+
+        // 1. Hand scrolls PDF first
+        _ = engine.processFrame(contacts: [MappedContact(id: 1, point: CGPoint(x: 500, y: 400))], timestamp: 1.00)
+        let handScroll = engine.processFrame(contacts: [MappedContact(id: 1, point: CGPoint(x: 500, y: 440))], timestamp: 1.06)
+        XCTAssertEqual(handScroll.count, 2)
+        _ = engine.processFrame(contacts: [], timestamp: 1.10)
+
+        // 2. Smart Pencil touches PDF immediately after hand scroll -> emits stylusDown, NOT scroll!
+        let strokeStart = CGPoint(x: 600, y: 300)
+        let strokeTinyJitter = CGPoint(x: 600.6, y: 300.4) // < 1.5pt tap jitter suppressed
+        let strokeMove = CGPoint(x: 640, y: 330)
+
+        let downActions = engine.processStylus(
+            sample: StylusSample(tipSwitch: true, barrelSwitch: false, eraser: false, invert: false, inRange: true, rawX: 14000, rawY: 7000, pressure: 0.7, timestamp: 1.20),
+            screenPoint: strokeStart
+        )
+        XCTAssertEqual(downActions, [
+            .tabletProximity(at: strokeStart, inRange: true, pointerType: .pen),
+            .stylusDown(at: strokeStart, pressure: 0.7, tiltX: 0, tiltY: 0, pointerType: .pen, clickCount: 1)
+        ])
+
+        let jitterActions = engine.processStylus(
+            sample: StylusSample(tipSwitch: true, barrelSwitch: false, eraser: false, invert: false, inRange: true, rawX: 14005, rawY: 7005, pressure: 0.7, timestamp: 1.21),
+            screenPoint: strokeTinyJitter
+        )
+        XCTAssertTrue(jitterActions.isEmpty, "Sub-1.5pt micro-jitter on initial tap must not emit drag")
+
+        let dragActions = engine.processStylus(
+            sample: StylusSample(tipSwitch: true, barrelSwitch: false, eraser: false, invert: false, inRange: true, rawX: 15000, rawY: 7600, pressure: 0.8, timestamp: 1.24),
+            screenPoint: strokeMove
+        )
+        XCTAssertEqual(dragActions, [
+            .stylusDragged(to: strokeMove, pressure: 0.8, tiltX: 0, tiltY: 0, pointerType: .pen)
+        ])
+
+        // 3. Lift packet with zeroed rawX/rawY must release at strokeMove (not top-left origin!)
+        let upActions = engine.processStylus(
+            sample: StylusSample(tipSwitch: false, barrelSwitch: false, eraser: false, invert: false, inRange: false, rawX: 0, rawY: 0, pressure: 0, timestamp: 1.28),
+            screenPoint: CGPoint(x: 1470, y: -124)
+        )
+        XCTAssertEqual(upActions, [
+            .stylusUp(at: strokeMove, pointerType: .pen, clickCount: 1),
+            .tabletProximity(at: strokeMove, inRange: false, pointerType: .pen)
+        ])
     }
 }
 

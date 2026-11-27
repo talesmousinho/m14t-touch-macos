@@ -38,7 +38,9 @@ public enum HID {
         public static let multiTouch: UInt8 = 0x0C
         /// Primary Device Configuration feature report (`InputMode`, `SurfaceSwitch`).
         public static let deviceConfigPrimary: UInt8 = 0x0E
-        /// Secondary single-slot Touch report on interface 1 (11 bytes, `X: 0...30931`, `Y: 0...17399`).
+        /// Interface 1 single-transducer Smart Pencil contact report (11 bytes, `X: 0...30931`, `Y: 0...17399`).
+        public static let stylusTouch: UInt8 = 0x20
+        /// Legacy alias for `stylusTouch` (`0x20`).
         public static let secondaryTouch: UInt8 = 0x20
         /// Secondary Device Configuration feature report on interface 1.
         public static let deviceConfigSecondary: UInt8 = 0x23

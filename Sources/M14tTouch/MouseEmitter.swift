@@ -221,16 +221,23 @@ public final class MouseEmitter {
 
     // MARK: - Native Wacom / Smart Pencil Tablet Event Synthesis
 
+    private static let syntheticTabletDeviceID: Int64 = 1
+
     private func postTabletProximity(at point: CGPoint, inRange: Bool, pointerType: StylusPointerType) {
         guard let event = CGEvent(source: nil) else { return }
         event.type = .tabletProximity
         event.location = point
-        event.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventUserData)
+        // Set subtype FIRST per Apple Quartz Event Services specification.
         event.setIntegerValueField(.mouseEventSubtype, value: 2) // kCGEventMouseSubtypeTabletProximity
         event.setIntegerValueField(.tabletProximityEventEnterProximity, value: inRange ? 1 : 0)
+        event.setIntegerValueField(.tabletProximityEventDeviceID, value: Self.syntheticTabletDeviceID)
+        event.setIntegerValueField(.tabletProximityEventSystemTabletID, value: Self.syntheticTabletDeviceID)
+        event.setIntegerValueField(.tabletProximityEventPointerID, value: 1)
+        event.setIntegerValueField(.tabletProximityEventVendorPointerSerialNumber, value: 1)
         event.setIntegerValueField(.tabletProximityEventPointerType, value: Int64(pointerType.rawValue))
         event.setIntegerValueField(.tabletProximityEventVendorID, value: 0x056A) // Wacom
         event.setIntegerValueField(.tabletProximityEventCapabilityMask, value: 0x07FF)
+        event.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventUserData)
         event.post(tap: .cghidEventTap)
     }
 
@@ -252,10 +259,11 @@ public final class MouseEmitter {
             return
         }
 
-        // kCGEventMouseSubtypeTabletPoint = 1: standard mouse/drag event for Finder/UI,
-        // plus embedded tablet pressure, tilt, and pen/eraser pointer type for creative apps.
-        event.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventUserData)
+        // Set `kCGEventMouseSubtypeTabletPoint` (1) FIRST before populating tablet fields
+        // so AppKit, AnnotationKit (Apple Preview Markup Draw/Sketch), and creative apps
+        // bind pressure, tilt, and transducer ID cleanly without locking the cursor.
         event.setIntegerValueField(.mouseEventSubtype, value: 1)
+        event.setIntegerValueField(.tabletEventDeviceID, value: Self.syntheticTabletDeviceID)
         if clickCount > 0 {
             event.setIntegerValueField(.mouseEventClickState, value: Int64(clickCount))
         }
@@ -264,6 +272,7 @@ public final class MouseEmitter {
         event.setDoubleValueField(.tabletEventTiltX, value: tiltX)
         event.setDoubleValueField(.tabletEventTiltY, value: tiltY)
         event.setIntegerValueField(.tabletProximityEventPointerType, value: Int64(pointerType.rawValue))
+        event.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventUserData)
         event.post(tap: .cghidEventTap)
     }
 

@@ -11,7 +11,7 @@ SCRIPTS_DIR="$DIST_DIR/pkg-scripts"
 PKG_COMPONENT="$DIST_DIR/m14ttouch-driver-component.pkg"
 PKG_OUTPUT="${PKG_OUTPUT:-$DIST_DIR/M14tTouch-Driver.pkg}"
 DRIVER_ID="${DRIVER_ID:-com.talesfonseca.m14ttouch.driver}"
-APP_VERSION="${APP_VERSION:-2.1.1}"
+APP_VERSION="${APP_VERSION:-2.1.2}"
 
 swift build -c "$CONFIGURATION" --product m14ttouch
 HELPER_BIN="$BUILD_DIR/m14ttouch"
