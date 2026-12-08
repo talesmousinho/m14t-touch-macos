@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-TARGET_PATH="${1:-$ROOT/.build/artifacts/M14tTouch-2.1.2.dmg}"
+TARGET_PATH="${1:-$ROOT/.build/artifacts/M14tTouch-2.1.3.dmg}"
 
 if [[ ! -f "$TARGET_PATH" ]]; then
     echo "Artifact not found: $TARGET_PATH" >&2

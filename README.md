@@ -7,11 +7,11 @@
 ### Multi-Touch. Smart Pencil. 75Hz Retina HiDPI.
 **Compatible with Lenovo's ThinkVision M14t on macOS.**
 
-> ### Quick Install (v2.1.2 — Zero Gatekeeper Prompts)
+> ### Quick Install (v2.1.3 — Zero Gatekeeper Prompts)
 > ```bash
 > curl -fsSL https://raw.githubusercontent.com/talesmousinho/m14t-touch-macos/main/install-prebuilt.sh | bash
 > ```
-> *Installs **`/Applications/M14tTouch.app`** with zero quarantine prompts, or **[💿 Download M14tTouch-2.1.2.dmg](https://raw.githubusercontent.com/talesmousinho/m14t-touch-macos/main/.build/artifacts/M14tTouch-2.1.2.dmg)** manually.*
+> *Installs **`/Applications/M14tTouch.app`** with zero quarantine prompts, or **[💿 Download M14tTouch-2.1.3.dmg](https://raw.githubusercontent.com/talesmousinho/m14t-touch-macos/main/.build/artifacts/M14tTouch-2.1.3.dmg)** manually.*
 
 </div>
 
@@ -118,7 +118,7 @@ curl -fsSL https://raw.githubusercontent.com/talesmousinho/m14t-touch-macos/main
 ```
 
 #### Option B — Manual Disk Image (`.dmg`)
-1. Download **[M14tTouch-2.1.2.dmg](https://raw.githubusercontent.com/talesmousinho/m14t-touch-macos/main/.build/artifacts/M14tTouch-2.1.2.dmg)** and double-click to mount the disk image.
+1. Download **[M14tTouch-2.1.3.dmg](https://raw.githubusercontent.com/talesmousinho/m14t-touch-macos/main/.build/artifacts/M14tTouch-2.1.3.dmg)** and double-click to mount the disk image.
 2. Drag **M14tTouch.app** into your **Applications** folder.
 3. Clear the browser quarantine flag in Terminal and open **M14tTouch**:
    ```bash
@@ -142,7 +142,7 @@ Prefer building from source or scripting display presets from the terminal? Only
 ```bash
 # Build standalone app bundle and disk image:
 Scripts/build-app.sh  # -> .build/artifacts/M14tTouch.app
-Scripts/build-dmg.sh  # -> .build/artifacts/M14tTouch-2.1.2.dmg
+Scripts/build-dmg.sh  # -> .build/artifacts/M14tTouch-2.1.3.dmg
 
 # Or build and install the standalone headless CLI binary (`~/.local/bin/m14ttouch`):
 ./install.sh --autostart

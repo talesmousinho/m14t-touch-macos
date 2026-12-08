@@ -508,8 +508,6 @@ public struct StatusDot: View {
     public let color: Color
     public let isPulsing: Bool
 
-    @State private var pulseExpanded = false
-
     public init(color: Color, isPulsing: Bool = false) {
         self.color = color
         self.isPulsing = isPulsing
@@ -519,25 +517,17 @@ public struct StatusDot: View {
         let resolvedColor = AppColor.accessibleForeground(color, for: colorScheme)
 
         ZStack {
-            Circle()
-                .stroke(resolvedColor.opacity(isPulsing ? 0.42 : 0), lineWidth: 1.5)
-                .scaleEffect(pulseExpanded ? 1.9 : 1.0)
-                .opacity(pulseExpanded ? 0.0 : (isPulsing ? 1.0 : 0.0))
+            if isPulsing {
+                Circle()
+                    .fill(resolvedColor.opacity(0.22))
+                    .frame(width: 14, height: 14)
+            }
 
             Circle()
                 .fill(resolvedColor)
                 .frame(width: 8, height: 8)
         }
         .frame(width: 16, height: 16)
-        .task(id: isPulsing) {
-            guard isPulsing else {
-                pulseExpanded = false
-                return
-            }
-            withAnimation(.easeOut(duration: 1.5).repeatForever(autoreverses: false)) {
-                pulseExpanded = true
-            }
-        }
         .accessibilityHidden(true)
     }
 }

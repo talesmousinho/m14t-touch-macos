@@ -102,7 +102,8 @@ public final class GestureEngine {
             lastSpan: Double
         )
         case multiFingerPending(
-            fingerCount: Int,
+            currentCount: Int,
+            maxCount: Int,
             startCentroid: CGPoint,
             lastCentroid: CGPoint,
             startSpan: Double,
@@ -757,7 +758,8 @@ public final class GestureEngine {
         case .idle, .oneFingerPending, .oneFingerDragging, .oneFingerScrolling,
              .twoFingerPending, .twoFingerScrolling, .twoFingerPinching:
             state = .multiFingerPending(
-                fingerCount: contacts.count,
+                currentCount: contacts.count,
+                maxCount: contacts.count,
                 startCentroid: centroid,
                 lastCentroid: centroid,
                 startSpan: span,
@@ -765,13 +767,27 @@ public final class GestureEngine {
             )
             return cleanupActions
 
-        case let .multiFingerPending(fingerCount, startCentroid, _, startSpan, startTime):
+        case let .multiFingerPending(currentCount, maxCount, startCentroid, _, startSpan, startTime):
+            // Re-anchor baseline geometry when fingers/palm contacts are added or lifted out of sync
+            // so discontinuous centroid/span shifts never misfire Spaces, Mission Control, or Show Desktop.
+            if contacts.count != currentCount {
+                state = .multiFingerPending(
+                    currentCount: contacts.count,
+                    maxCount: max(maxCount, contacts.count),
+                    startCentroid: centroid,
+                    lastCentroid: centroid,
+                    startSpan: span,
+                    startTime: timestamp
+                )
+                return cleanupActions
+            }
+
             let dx = centroid.x - startCentroid.x
             let dy = centroid.y - startCentroid.y
             let dist = hypot(dx, dy)
 
             // 4/5-finger spread/pinch for Show Desktop if >= 4 fingers expand radially without large centroid translation
-            if max(fingerCount, contacts.count) >= 4,
+            if contacts.count >= 4,
                startSpan > 30,
                abs(span - startSpan) > 55,
                abs(span - startSpan) > dist * 1.3 {
@@ -800,7 +816,8 @@ public final class GestureEngine {
             }
 
             state = .multiFingerPending(
-                fingerCount: max(fingerCount, contacts.count),
+                currentCount: contacts.count,
+                maxCount: max(maxCount, contacts.count),
                 startCentroid: startCentroid,
                 lastCentroid: centroid,
                 startSpan: startSpan,

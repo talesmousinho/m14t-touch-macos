@@ -263,6 +263,14 @@ public struct DaemonState: Codable, Sendable, Equatable {
         timestamp = try c.decodeIfPresent(TimeInterval.self, forKey: .timestamp) ?? 0
         activeConfig = try c.decodeIfPresent(TouchConfig.self, forKey: .activeConfig)
     }
+
+    public func hasSameRuntimeState(as other: DaemonState) -> Bool {
+        pid == other.pid &&
+        isAccessibilityTrusted == other.isAccessibilityTrusted &&
+        isInputMonitoringTrusted == other.isInputMonitoringTrusted &&
+        binaryPath == other.binaryPath &&
+        activeConfig == other.activeConfig
+    }
 }
 
 public enum DaemonStateStore {

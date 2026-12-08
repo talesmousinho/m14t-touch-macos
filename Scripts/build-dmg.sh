@@ -4,7 +4,7 @@ export COPYFILE_DISABLE=1
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST_DIR="${DIST_DIR:-$ROOT/.build/artifacts}"
-APP_VERSION="${APP_VERSION:-2.1.2}"
+APP_VERSION="${APP_VERSION:-2.1.3}"
 DMG_OUTPUT="${DMG_OUTPUT:-$DIST_DIR/M14tTouch-${APP_VERSION}.dmg}"
 STAGING_DIR="$DIST_DIR/dmg-root"
 

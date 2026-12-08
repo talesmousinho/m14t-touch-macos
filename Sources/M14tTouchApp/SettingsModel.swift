@@ -41,30 +41,30 @@ public final class SettingsModel: ObservableObject {
     @Published public var driverPID: Int? = nil
 
     @Published public var selectedTab: SettingsTab = .service
+    @Published public var isSettingsWindowOpen = true
     @Published public var isSaving = false
     @Published public var saveSuccess = false
 
     private var driver: HIDTouchDriver?
     private var lastAppliedPreferences: AppPreferences
     private var debouncedSaveTask: Task<Void, Never>?
-    private var periodicTimer: Timer?
     private var notificationObserver: NSObjectProtocol?
+    private var displayObserver: DisplayReconfigurationObserver?
 
-    private static let logDirectoryURL: URL = FileManager.default
+    nonisolated private static let logQueue = DispatchQueue(
+        label: "com.talesfonseca.M14tTouch.DriverLog",
+        qos: .utility
+    )
+
+    nonisolated private static let logDirectoryURL: URL = FileManager.default
         .homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Logs/M14tTouch", isDirectory: true)
 
-    private static let logFileURL: URL = logDirectoryURL.appendingPathComponent("driver.log")
+    nonisolated private static let logFileURL: URL = logDirectoryURL.appendingPathComponent("driver.log")
 
     private let timeFormatter: DateFormatter = {
         let df = DateFormatter()
         df.timeStyle = .medium
-        return df
-    }()
-
-    private static let logDateFormatter: ISO8601DateFormatter = {
-        let df = ISO8601DateFormatter()
-        df.formatOptions = [.withInternetDateTime]
         return df
     }()
 
@@ -85,7 +85,7 @@ public final class SettingsModel: ObservableObject {
         if let obs = notificationObserver {
             NotificationCenter.default.removeObserver(obs)
         }
-        periodicTimer?.invalidate()
+        displayObserver?.stop()
     }
 
     private func setupObservers() {
@@ -95,14 +95,27 @@ public final class SettingsModel: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.refreshAll(animated: true)
+                guard let self, self.isSettingsWindowOpen else { return }
+                self.refreshAll(animated: false)
             }
         }
 
-        periodicTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+        let observer = DisplayReconfigurationObserver { [weak self] in
             Task { @MainActor [weak self] in
-                self?.refreshPermissions(animated: false)
+                guard let self, self.isSettingsWindowOpen else { return }
+                self.refreshDisplays(animated: false)
             }
+        }
+        observer.start()
+        self.displayObserver = observer
+    }
+
+    public func setSettingsWindowOpen(_ isOpen: Bool) {
+        if isSettingsWindowOpen != isOpen {
+            isSettingsWindowOpen = isOpen
+        }
+        if isOpen {
+            refreshAll(animated: false)
         }
     }
 
@@ -144,7 +157,7 @@ public final class SettingsModel: ObservableObject {
         }
         refreshDriverStatus()
         refreshPermissions(animated: animated)
-        refreshDisplays()
+        refreshDisplays(animated: animated)
     }
 
     public func refreshPermissions() {
@@ -152,7 +165,7 @@ public final class SettingsModel: ObservableObject {
     }
 
     public func refreshPermissions(animated: Bool) {
-        if animated {
+        if animated, !isRefreshingPermissions {
             isRefreshingPermissions = true
         }
 
@@ -160,36 +173,62 @@ public final class SettingsModel: ObservableObject {
         let ax = AXIsProcessTrusted()
         let im = (IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted)
 
-        accessibilityGranted = ax
-        inputMonitoringGranted = im
+        if accessibilityGranted != ax {
+            accessibilityGranted = ax
+        }
+        if inputMonitoringGranted != im {
+            inputMonitoringGranted = im
+        }
         refreshDriverStatus()
 
         if animated {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
-                self?.isRefreshingPermissions = false
+                guard let self, self.isRefreshingPermissions else { return }
+                self.isRefreshingPermissions = false
             }
         }
     }
 
     public func refreshDriverStatus() {
         let running = driver?.isRunning ?? false
-        isDriverRunning = running
-        driverPID = running ? Int(ProcessInfo.processInfo.processIdentifier) : nil
+        let nextPID = running ? Int(ProcessInfo.processInfo.processIdentifier) : nil
+        if isDriverRunning != running {
+            isDriverRunning = running
+        }
+        if driverPID != nextPID {
+            driverPID = nextPID
+        }
     }
 
     public func refreshDisplays() {
-        isRefreshingDisplays = true
-        displays = DisplayResolver.all()
-        if let m14t = displays.first(where: { $0.isM14t }) {
-            preferences.displayIndex = m14t.index
+        refreshDisplays(animated: true)
+    }
+
+    public func refreshDisplays(animated: Bool) {
+        if animated, !isRefreshingDisplays {
+            isRefreshingDisplays = true
+        }
+        let detected = DisplayResolver.all()
+        if displays != detected {
+            displays = detected
+        }
+        if let m14t = detected.first(where: { $0.isM14t }) {
+            if preferences.displayIndex != m14t.index {
+                preferences.displayIndex = m14t.index
+            }
             lastAppliedPreferences.displayIndex = m14t.index
-        } else if !displays.contains(where: { $0.index == preferences.displayIndex }) {
-            let fallback = displays.first?.index ?? 1
-            preferences.displayIndex = fallback
+        } else if !detected.contains(where: { $0.index == preferences.displayIndex }) {
+            let fallback = detected.first?.index ?? 1
+            if preferences.displayIndex != fallback {
+                preferences.displayIndex = fallback
+            }
             lastAppliedPreferences.displayIndex = fallback
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
-            self?.isRefreshingDisplays = false
+        if animated {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+                guard let self, self.isRefreshingDisplays else { return }
+                self.isRefreshingDisplays = false
+            }
         }
     }
 
@@ -290,8 +329,12 @@ public final class SettingsModel: ObservableObject {
         newDriver.onPermissionStateChanged = { [weak self] ax, im in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.accessibilityGranted = ax
-                self.inputMonitoringGranted = im
+                if self.accessibilityGranted != ax {
+                    self.accessibilityGranted = ax
+                }
+                if self.inputMonitoringGranted != im {
+                    self.inputMonitoringGranted = im
+                }
             }
         }
 
@@ -419,19 +462,21 @@ public final class SettingsModel: ObservableObject {
         NSWorkspace.shared.open(url)
     }
 
-    private static func appendDriverLog(_ message: String) {
-        try? FileManager.default.createDirectory(at: logDirectoryURL, withIntermediateDirectories: true)
-        let timestamp = logDateFormatter.string(from: Date())
-        let line = "[\(timestamp)] \(message)\n"
-        guard let data = line.data(using: .utf8) else { return }
-
-        if FileManager.default.fileExists(atPath: logFileURL.path),
-           let handle = try? FileHandle(forWritingTo: logFileURL) {
-            _ = try? handle.seekToEnd()
-            try? handle.write(contentsOf: data)
-            try? handle.close()
-        } else {
-            try? data.write(to: logFileURL, options: .atomic)
+    nonisolated private static func appendDriverLog(_ message: String) {
+        let now = Date()
+        logQueue.async {
+            let timestamp = now.ISO8601Format()
+            let line = "[\(timestamp)] \(message)\n"
+            guard let data = line.data(using: .utf8) else { return }
+            try? FileManager.default.createDirectory(at: logDirectoryURL, withIntermediateDirectories: true)
+            if FileManager.default.fileExists(atPath: logFileURL.path),
+               let handle = try? FileHandle(forWritingTo: logFileURL) {
+                _ = try? handle.seekToEnd()
+                try? handle.write(contentsOf: data)
+                try? handle.close()
+            } else {
+                try? data.write(to: logFileURL, options: .atomic)
+            }
         }
     }
 }

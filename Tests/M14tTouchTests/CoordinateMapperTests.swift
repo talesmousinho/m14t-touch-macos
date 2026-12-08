@@ -474,6 +474,39 @@ final class GestureEngineTests: XCTestCase {
         XCTAssertEqual(swipeUp, [.systemGesture(.missionControl)])
     }
 
+    func testStaggeredMultiFingerOrPalmLandingDoesNotMisfireSystemGestures() {
+        let engine = GestureEngine(config: TouchConfig(naturalSpacesSwipe: true))
+
+        // 3 stationary fingers land first
+        let f3 = [
+            MappedContact(id: 1, point: CGPoint(x: 600, y: 500)),
+            MappedContact(id: 2, point: CGPoint(x: 640, y: 500)),
+            MappedContact(id: 3, point: CGPoint(x: 680, y: 500))
+        ]
+        XCTAssertTrue(engine.processFrame(contacts: f3, timestamp: 1.00).isEmpty)
+
+        // 4th contact (thumb/palm heel) lands far away while first 3 fingers stay completely still:
+        // must re-anchor centroid/span instead of misfiring Show Desktop / App Expose / Space swipe!
+        let f4 = f3 + [MappedContact(id: 4, point: CGPoint(x: 920, y: 740))]
+        let staggeredLand = engine.processFrame(contacts: f4, timestamp: 1.02)
+        XCTAssertTrue(staggeredLand.isEmpty, "Adding a 4th contact must not misfire a system gesture: \(staggeredLand)")
+
+        // 4th contact lifts leaving original 3 stationary fingers -> still no phantom system gesture
+        let staggeredLift = engine.processFrame(contacts: f3, timestamp: 1.04)
+        XCTAssertTrue(staggeredLift.isEmpty, "Lifting a 4th contact must not misfire a system gesture: \(staggeredLift)")
+
+        // Actual 3-finger swipe left by 80pt afterwards still triggers Desktop switch cleanly
+        let actualSwipe = engine.processFrame(
+            contacts: [
+                MappedContact(id: 1, point: CGPoint(x: 520, y: 500)),
+                MappedContact(id: 2, point: CGPoint(x: 560, y: 500)),
+                MappedContact(id: 3, point: CGPoint(x: 600, y: 500))
+            ],
+            timestamp: 1.09
+        )
+        XCTAssertEqual(actualSwipe, [.systemGesture(.spaceRight)])
+    }
+
     func testSmartPencilHoverPressureTiltAndBothBarrelButtons() {
         let engine = GestureEngine(config: TouchConfig(
             oneFingerMode: .scrollAndHoldToSelect,
@@ -1088,6 +1121,78 @@ final class DriverRestartRequirementTests: XCTestCase {
         let decoded = try JSONDecoder().decode(DaemonState.self, from: legacyJSON)
         XCTAssertEqual(decoded.pid, 54321)
         XCTAssertNil(decoded.activeConfig)
+    }
+
+    func testIdleCPUAndWindowServerGlitchRegressions() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+
+        func stripComments(_ path: String) throws -> String {
+            let url = repoRoot.appendingPathComponent(path)
+            return try String(contentsOf: url, encoding: .utf8)
+                .components(separatedBy: .newlines)
+                .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
+                .joined(separator: "\n")
+        }
+
+        let glassTheme = try stripComments("Sources/M14tTouchApp/GlassTheme.swift")
+        XCTAssertFalse(
+            glassTheme.contains(".repeatForever"),
+            "StatusDot must not run a 60fps .repeatForever animation inside Liquid Glass containers."
+        )
+
+        let settingsModel = try stripComments("Sources/M14tTouchApp/SettingsModel.swift")
+        XCTAssertFalse(
+            settingsModel.contains("Timer.scheduledTimer"),
+            "SettingsModel must not run a redundant 3s background Timer polling TCC and dirtying @Published state."
+        )
+
+        let appSource = try stripComments("Sources/M14tTouchApp/M14tTouchApp.swift")
+        XCTAssertTrue(
+            appSource.contains("isSettingsWindowOpen"),
+            "M14tTouchApp must unmount RootSplitView when the Settings window is closed in menu bar mode."
+        )
+
+        let driverSource = try stripComments("Sources/M14tTouch/HIDTouchDriver.swift")
+        XCTAssertFalse(
+            driverSource.contains("CFRunLoopAddSource(CFRunLoopGetMain(), source"),
+            "Global cghidEventTap must run on a dedicated interactive RunLoop thread, not CFRunLoopGetMain()."
+        )
+
+        let s1 = DaemonState(
+            pid: 1398,
+            isAccessibilityTrusted: true,
+            isInputMonitoringTrusted: true,
+            binaryPath: "/Applications/M14tTouch.app/Contents/MacOS/M14tTouch",
+            timestamp: 100,
+            activeConfig: TouchConfig()
+        )
+        let s2 = DaemonState(
+            pid: 1398,
+            isAccessibilityTrusted: true,
+            isInputMonitoringTrusted: true,
+            binaryPath: "/Applications/M14tTouch.app/Contents/MacOS/M14tTouch",
+            timestamp: 200,
+            activeConfig: TouchConfig()
+        )
+        XCTAssertTrue(s1.hasSameRuntimeState(as: s2))
+
+        let stylusOnlyMask = HIDTouchDriver.globalTapEventMask(
+            stylusEnabled: true,
+            returnCursorToMainDisplay: false
+        )
+        XCTAssertEqual(stylusOnlyMask & (1 << CGEventType.scrollWheel.rawValue), 0)
+
+        let autoReturnMask = HIDTouchDriver.globalTapEventMask(
+            stylusEnabled: true,
+            returnCursorToMainDisplay: true
+        )
+        XCTAssertNotEqual(autoReturnMask & (1 << CGEventType.scrollWheel.rawValue), 0)
+
+        let idleDriver = HIDTouchDriver(config: TouchConfig(promptForAccessibility: false))
+        XCTAssertFalse(idleDriver.isHoldWatchdogActive)
     }
 }
 

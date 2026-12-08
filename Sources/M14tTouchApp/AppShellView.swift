@@ -349,6 +349,7 @@ struct MenuBarContentView: View {
         if let tab {
             model.selectedTab = tab
         }
+        model.setSettingsWindowOpen(true)
         NSApp.setActivationPolicy(.regular)
         openWindow(id: "settings")
         NSApp.activate(ignoringOtherApps: true)
@@ -360,10 +361,14 @@ struct MenuBarContentView: View {
     }
 
     private func bindDelegateCallbacks() {
-        appDelegate.onOpenSettings = {
+        let settingsModel = model
+        appDelegate.onOpenSettings = { [weak settingsModel] in
+            settingsModel?.setSettingsWindowOpen(true)
             openWindow(id: "settings")
         }
-        let settingsModel = model
+        appDelegate.onWindowVisibilityChanged = { [weak settingsModel] isOpen in
+            settingsModel?.setSettingsWindowOpen(isOpen)
+        }
         appDelegate.onWillTerminate = { [weak settingsModel] in
             settingsModel?.stopDriver()
         }
