@@ -76,6 +76,9 @@ public final class SettingsModel: ObservableObject {
         self.displays = DisplayResolver.all()
 
         cleanupLegacyLaunchAgent()
+        if !loadedPrefs.debugMode {
+            Self.closeAndPurgeDebugLogs()
+        }
         startDriver(savePreferences: false)
         refreshAll(animated: false)
         setupObservers()
@@ -250,6 +253,10 @@ public final class SettingsModel: ObservableObject {
                 statusMessage = "Login item error: \(error.localizedDescription)"
                 return
             }
+        }
+
+        if preferences.debugMode != previous.debugMode, !preferences.debugMode {
+            Self.closeAndPurgeDebugLogs()
         }
 
         if preferences.requiresDriverRestart(comparedTo: previous) {
@@ -462,21 +469,71 @@ public final class SettingsModel: ObservableObject {
         NSWorkspace.shared.open(url)
     }
 
+    nonisolated private static let maxLogFileBytes: UInt64 = 256 * 1024
+
+    private final class PersistentLogSink: @unchecked Sendable {
+        static let shared = PersistentLogSink()
+        private var handle: FileHandle?
+        private var bytesWritten: UInt64 = 0
+
+        func append(_ data: Data, directoryURL: URL, fileURL: URL) {
+            if handle == nil {
+                try? FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+                if !FileManager.default.fileExists(atPath: fileURL.path) {
+                    FileManager.default.createFile(atPath: fileURL.path, contents: nil)
+                }
+                if let opened = try? FileHandle(forWritingTo: fileURL) {
+                    let existingSize = (try? FileManager.default.attributesOfItem(atPath: fileURL.path)[.size] as? UInt64) ?? 0
+                    if existingSize > SettingsModel.maxLogFileBytes {
+                        try? opened.truncate(atOffset: 0)
+                        bytesWritten = 0
+                    } else {
+                        _ = try? opened.seekToEnd()
+                        bytesWritten = existingSize
+                    }
+                    handle = opened
+                }
+            }
+
+            guard let activeHandle = handle else { return }
+
+            do {
+                if bytesWritten + UInt64(data.count) > SettingsModel.maxLogFileBytes {
+                    try activeHandle.truncate(atOffset: 0)
+                    try activeHandle.seek(toOffset: 0)
+                    bytesWritten = 0
+                }
+                try activeHandle.write(contentsOf: data)
+                bytesWritten += UInt64(data.count)
+            } catch {
+                try? activeHandle.close()
+                handle = nil
+            }
+        }
+
+        func closeAndPurge(directoryURL: URL) {
+            try? handle?.close()
+            handle = nil
+            bytesWritten = 0
+            for name in ["driver.log", "driver.prev.log", "helper.out.log", "helper.err.log"] {
+                try? FileManager.default.removeItem(at: directoryURL.appendingPathComponent(name))
+            }
+        }
+    }
+
+    nonisolated private static func closeAndPurgeDebugLogs() {
+        logQueue.async {
+            PersistentLogSink.shared.closeAndPurge(directoryURL: logDirectoryURL)
+        }
+    }
+
     nonisolated private static func appendDriverLog(_ message: String) {
         let now = Date()
         logQueue.async {
             let timestamp = now.ISO8601Format()
             let line = "[\(timestamp)] \(message)\n"
             guard let data = line.data(using: .utf8) else { return }
-            try? FileManager.default.createDirectory(at: logDirectoryURL, withIntermediateDirectories: true)
-            if FileManager.default.fileExists(atPath: logFileURL.path),
-               let handle = try? FileHandle(forWritingTo: logFileURL) {
-                _ = try? handle.seekToEnd()
-                try? handle.write(contentsOf: data)
-                try? handle.close()
-            } else {
-                try? data.write(to: logFileURL, options: .atomic)
-            }
+            PersistentLogSink.shared.append(data, directoryURL: logDirectoryURL, fileURL: logFileURL)
         }
     }
 }

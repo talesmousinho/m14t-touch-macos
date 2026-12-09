@@ -82,18 +82,23 @@ public final class HIDTouchDriver {
         var cursorMovedByTouchToExternal: Bool = false
         var lastMainDisplayPosition: CGPoint? = nil
         var mainDisplayBounds: CGRect = .zero
+        var isPointerTapEnabled: Bool = false
     }
 
     private var tapStateLock = os_unfair_lock_s()
     private var tapState = GlobalTapState()
     private var cursorMovedByTouchToExternal = false
     private var lastMainDisplayPosition: CGPoint?
-    private var eventTap: CFMachPort?
-    private var eventTapRunLoopSource: CFRunLoopSource?
+    private var tabletEventTap: CFMachPort?
+    private var tabletEventTapSource: CFRunLoopSource?
+    private var pointerEventTap: CFMachPort?
+    private var pointerEventTapSource: CFRunLoopSource?
     private var eventTapRunLoop: CFRunLoop?
     private var eventTapThread: Thread?
     private var eventTapDoneSemaphore: DispatchSemaphore?
-    private var activeEventTapMask: CGEventMask = 0
+    private var activeTabletTapMask: CGEventMask = 0
+    private var activePointerTapMask: CGEventMask = 0
+    private var stylusTapCooldownWorkItem: DispatchWorkItem?
 
     // On-demand timers for stationary long-press / stylus timeout and initial TCC permission grant polling
     private var holdTimer: DispatchSourceTimer?
@@ -105,6 +110,7 @@ public final class HIDTouchDriver {
     private var lastReportedPermissions: (ax: Bool, im: Bool)?
 
     var isHoldWatchdogActive: Bool { holdTimer != nil }
+    var isPointerTapCurrentlyEnabled: Bool { withTapLock { tapState.isPointerTapEnabled } }
 
     public private(set) var isRunning = false
     public var onPermissionStateChanged: ((_ accessibility: Bool, _ inputMonitoring: Bool) -> Void)?
@@ -248,6 +254,7 @@ public final class HIDTouchDriver {
             tapState.lastStylusPacketTime = stylusPacketTime
             tapState.lastTouchOrStylusActivityTime = activityTime
         }
+        refreshPointerTapEnablement()
     }
 
     private static func from(_ ctx: UnsafeMutableRawPointer?) -> HIDTouchDriver {
@@ -490,6 +497,7 @@ public final class HIDTouchDriver {
                 lastTouchOrStylusActivityTime = now
             }
             syncTapState()
+            scheduleStylusTapCooldownCheck()
             if config.debugMode {
                 log("HID-RAW stylus report=0x\(String(format: "%02X", reportID)) tip=\(sample.tipSwitch) inRange=\(sample.inRange) eraser=\(sample.eraser) barrel=\(sample.barrelSwitch) top=\(sample.secondaryBarrelSwitch) x=\(Int(sample.rawX)) y=\(Int(sample.rawY)) p=\(String(format: "%.2f", sample.pressure))")
             }
@@ -572,12 +580,14 @@ public final class HIDTouchDriver {
                     stylusState.rawPressure = touching ? stylusState.maxPressure * 0.65 : 0
                     stylusState.dirty = true
                     lastStylusPacketTime = now
+                    syncTapState()
                     scheduleFrameFlush()
                     return
                 }
             }
             updateStylusElement(page: page, usage: usage, intVal: intVal, logicalMax: logicalMax)
             lastStylusPacketTime = now
+            syncTapState()
             scheduleFrameFlush()
             return
         }
@@ -797,7 +807,7 @@ public final class HIDTouchDriver {
         }
 
         let actions = gestureEngine.processFrame(contacts: activeMapped, timestamp: now)
-        if !actions.isEmpty {
+        if Self.shouldLogGestureActions(actions, debugMode: config.debugMode) {
             log("🖐️  fingers=\(activeMapped.count) → \(actions)")
         }
         emitter.execute(actions)
@@ -813,17 +823,14 @@ public final class HIDTouchDriver {
         let actions = gestureEngine.processStylus(sample: sample, screenPoint: screenPt)
         isTouchActive = gestureEngine.isStylusInRange || previousActiveFingerCount > 0
         syncTapState()
+        scheduleStylusTapCooldownCheck()
         if isTouchActive {
             ensureHoldWatchdogRunning()
         } else {
             stopHoldWatchdog()
         }
         if !actions.isEmpty {
-            let hasNonHoverAction = actions.contains { action in
-                if case .stylusHover = action { return false }
-                return true
-            }
-            if config.debugMode || hasNonHoverAction {
+            if Self.shouldLogGestureActions(actions, debugMode: config.debugMode) {
                 log("✏️  stylus → \(actions)")
             }
             emitter.execute(actions)
@@ -854,12 +861,15 @@ public final class HIDTouchDriver {
             let now = ProcessInfo.processInfo.systemUptime
             let actions = self.gestureEngine.checkTimeouts(now: now)
             if !actions.isEmpty {
-                self.log("⏱️  hold → \(actions)")
+                if Self.shouldLogGestureActions(actions, debugMode: self.config.debugMode) {
+                    self.log("⏱️  hold → \(actions)")
+                }
                 self.emitter.execute(actions)
             }
             if !self.gestureEngine.isStylusInRange && self.previousActiveFingerCount == 0 {
                 self.isTouchActive = false
                 self.stopHoldWatchdog()
+                self.scheduleStylusTapCooldownCheck()
             }
             self.syncTapState()
         }
@@ -919,7 +929,22 @@ public final class HIDTouchDriver {
         }
     }
 
-    public static func globalTapEventMask(
+    public static func shouldLogGestureActions(_ actions: [GestureAction], debugMode: Bool) -> Bool {
+        debugMode && !actions.isEmpty
+    }
+
+    /// Passive tablet-only mask (`tabletPointer | tabletProximity`).
+    /// Physical mice and trackpads emit 0 tablet events/hour, so keeping this tiny mask
+    /// enabled costs 0.0% CPU while catching the very first Wacom proximity packet.
+    public static func passiveTabletTapEventMask(stylusEnabled: Bool) -> CGEventMask {
+        guard stylusEnabled else { return 0 }
+        return (1 << CGEventType.tabletPointer.rawValue) |
+               (1 << CGEventType.tabletProximity.rawValue)
+    }
+
+    /// High-frequency pointer/scroll mask (`mouseMoved`, buttons, drags, optional `scrollWheel`).
+    /// Created disabled and enabled ONLY while Smart Pencil is active or cursor auto-return is armed.
+    public static func onDemandPointerTapEventMask(
         stylusEnabled: Bool,
         returnCursorToMainDisplay: Bool
     ) -> CGEventMask {
@@ -934,56 +959,151 @@ public final class HIDTouchDriver {
             (1 << CGEventType.otherMouseUp.rawValue) |
             (1 << CGEventType.leftMouseDragged.rawValue) |
             (1 << CGEventType.rightMouseDragged.rawValue) |
-            (1 << CGEventType.otherMouseDragged.rawValue) |
-            (1 << CGEventType.tabletPointer.rawValue) |
-            (1 << CGEventType.tabletProximity.rawValue)
+            (1 << CGEventType.otherMouseDragged.rawValue)
         if returnCursorToMainDisplay {
             mask |= (1 << CGEventType.scrollWheel.rawValue)
         }
         return mask
     }
 
+    public static func globalTapEventMask(
+        stylusEnabled: Bool,
+        returnCursorToMainDisplay: Bool
+    ) -> CGEventMask {
+        passiveTabletTapEventMask(stylusEnabled: stylusEnabled) |
+        onDemandPointerTapEventMask(
+            stylusEnabled: stylusEnabled,
+            returnCursorToMainDisplay: returnCursorToMainDisplay
+        )
+    }
+
+    public static func shouldEnablePointerTap(
+        stylusEnabled: Bool,
+        returnCursorToMainDisplay: Bool,
+        isStylusInRange: Bool,
+        timeSinceLastStylusPacket: TimeInterval,
+        cursorMovedByTouchToExternal: Bool
+    ) -> Bool {
+        let needsStylusSuppression = stylusEnabled && (
+            isStylusInRange || (timeSinceLastStylusPacket >= 0 && timeSinceLastStylusPacket < 0.30)
+        )
+        let needsCursorAutoReturn = returnCursorToMainDisplay && cursorMovedByTouchToExternal
+        return needsStylusSuppression || needsCursorAutoReturn
+    }
+
+    private func refreshPointerTapEnablement(now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        var tapToToggle: CFMachPort?
+        var nextEnabled = false
+        withTapLock {
+            let shouldEnable = Self.shouldEnablePointerTap(
+                stylusEnabled: tapState.stylusEnabled,
+                returnCursorToMainDisplay: tapState.returnCursorToMainDisplay,
+                isStylusInRange: tapState.isStylusInRange,
+                timeSinceLastStylusPacket: now - tapState.lastStylusPacketTime,
+                cursorMovedByTouchToExternal: tapState.cursorMovedByTouchToExternal
+            )
+            if tapState.isPointerTapEnabled != shouldEnable, let tap = pointerEventTap {
+                tapState.isPointerTapEnabled = shouldEnable
+                tapToToggle = tap
+                nextEnabled = shouldEnable
+            }
+        }
+        if let tap = tapToToggle {
+            CGEvent.tapEnable(tap: tap, enable: nextEnabled)
+        }
+    }
+
+    private func scheduleStylusTapCooldownCheck() {
+        stylusTapCooldownWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.refreshPointerTapEnablement()
+        }
+        stylusTapCooldownWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.32, execute: item)
+    }
+
     private func setupCursorAutoReturnTap() {
-        let mask = Self.globalTapEventMask(
+        let tabletMask = Self.passiveTabletTapEventMask(stylusEnabled: config.stylusEnabled)
+        let pointerMask = Self.onDemandPointerTapEventMask(
             stylusEnabled: config.stylusEnabled,
             returnCursorToMainDisplay: config.returnCursorToMainDisplay
         )
-        guard mask != 0 else {
+        guard tabletMask != 0 || pointerMask != 0 else {
             tearDownCursorAutoReturnTap()
             return
         }
         guard isAccessibilityTrusted else { return }
-        if eventTap != nil, activeEventTapMask == mask {
+        if eventTapThread != nil,
+           activeTabletTapMask == tabletMask,
+           activePointerTapMask == pointerMask {
+            refreshPointerTapEnablement()
             return
         }
 
         tearDownCursorAutoReturnTap()
-        syncTapState()
 
         let context = Unmanaged.passUnretained(self).toOpaque()
 
-        let tap = CGEvent.tapCreate(
-            tap: .cghidEventTap,
-            place: .headInsertEventTap,
-            options: .defaultTap,
-            eventsOfInterest: mask,
-            callback: { (proxy, type, event, refcon) -> Unmanaged<CGEvent>? in
-                guard let refcon = refcon else { return Unmanaged.passUnretained(event) }
-                let driver = Unmanaged<HIDTouchDriver>.fromOpaque(refcon).takeUnretainedValue()
-                return driver.handleGlobalMouseEvent(proxy: proxy, type: type, event: event)
-            },
-            userInfo: context
-        )
-
-        guard let tap = tap,
-              let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) else {
-            log("⚠️  Could not create global pointer/tablet event tap (check Accessibility permission)")
-            return
+        var createdTabletTap: CFMachPort?
+        var createdTabletSource: CFRunLoopSource?
+        if tabletMask != 0 {
+            guard let tTap = CGEvent.tapCreate(
+                tap: .cghidEventTap,
+                place: .headInsertEventTap,
+                options: .defaultTap,
+                eventsOfInterest: tabletMask,
+                callback: { (proxy, type, event, refcon) -> Unmanaged<CGEvent>? in
+                    guard let refcon else { return Unmanaged.passUnretained(event) }
+                    let driver = Unmanaged<HIDTouchDriver>.fromOpaque(refcon).takeUnretainedValue()
+                    return driver.handlePassiveTabletEvent(proxy: proxy, type: type, event: event)
+                },
+                userInfo: context
+            ),
+            let tSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tTap, 0) else {
+                log("⚠️  Could not create tablet proximity event tap (check Accessibility permission)")
+                return
+            }
+            createdTabletTap = tTap
+            createdTabletSource = tSource
         }
 
-        self.eventTap = tap
-        self.eventTapRunLoopSource = source
-        self.activeEventTapMask = mask
+        var createdPointerTap: CFMachPort?
+        var createdPointerSource: CFRunLoopSource?
+        if pointerMask != 0 {
+            guard let pTap = CGEvent.tapCreate(
+                tap: .cghidEventTap,
+                place: .headInsertEventTap,
+                options: .defaultTap,
+                eventsOfInterest: pointerMask,
+                callback: { (proxy, type, event, refcon) -> Unmanaged<CGEvent>? in
+                    guard let refcon else { return Unmanaged.passUnretained(event) }
+                    let driver = Unmanaged<HIDTouchDriver>.fromOpaque(refcon).takeUnretainedValue()
+                    return driver.handleOnDemandPointerEvent(proxy: proxy, type: type, event: event)
+                },
+                userInfo: context
+            ),
+            let pSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, pTap, 0) else {
+                if let tTap = createdTabletTap {
+                    CFMachPortInvalidate(tTap)
+                }
+                log("⚠️  Could not create on-demand pointer event tap (check Accessibility permission)")
+                return
+            }
+            // Start disabled so normal 1,000 Hz physical mouse/trackpad movements incur 0% CPU.
+            CGEvent.tapEnable(tap: pTap, enable: false)
+            createdPointerTap = pTap
+            createdPointerSource = pSource
+        }
+
+        withTapLock {
+            self.tabletEventTap = createdTabletTap
+            self.tabletEventTapSource = createdTabletSource
+            self.pointerEventTap = createdPointerTap
+            self.pointerEventTapSource = createdPointerSource
+            self.activeTabletTapMask = tabletMask
+            self.activePointerTapMask = pointerMask
+            self.tapState.isPointerTapEnabled = false
+        }
 
         let ready = DispatchSemaphore(value: 0)
         let done = DispatchSemaphore(value: 0)
@@ -996,11 +1116,21 @@ public final class HIDTouchDriver {
                     self.eventTapRunLoop = rl
                 }
             }
-            CFRunLoopAddSource(rl, source, .commonModes)
-            CGEvent.tapEnable(tap: tap, enable: true)
+            if let createdTabletSource, let createdTabletTap {
+                CFRunLoopAddSource(rl, createdTabletSource, .commonModes)
+                CGEvent.tapEnable(tap: createdTabletTap, enable: true)
+            }
+            if let createdPointerSource {
+                CFRunLoopAddSource(rl, createdPointerSource, .commonModes)
+            }
             ready.signal()
             CFRunLoopRun()
-            CFRunLoopRemoveSource(rl, source, .commonModes)
+            if let createdTabletSource {
+                CFRunLoopRemoveSource(rl, createdTabletSource, .commonModes)
+            }
+            if let createdPointerSource {
+                CFRunLoopRemoveSource(rl, createdPointerSource, .commonModes)
+            }
             done.signal()
         }
         thread.name = "com.talesfonseca.M14tTouch.EventTap"
@@ -1009,21 +1139,40 @@ public final class HIDTouchDriver {
         thread.start()
         ready.wait()
 
-        log("🔄 Native tablet filter & pointer tracking tap enabled")
+        syncTapState()
+        log("🔄 Native tablet filter & on-demand pointer tap ready")
     }
 
     private func tearDownCursorAutoReturnTap() {
-        let tapToClose = eventTap
+        stylusTapCooldownWorkItem?.cancel()
+        stylusTapCooldownWorkItem = nil
+
         let doneSem = eventTapDoneSemaphore
+        var tTapToClose: CFMachPort?
+        var pTapToClose: CFMachPort?
         var rlToStop: CFRunLoop?
+
         withTapLock {
+            tTapToClose = tabletEventTap
+            pTapToClose = pointerEventTap
             rlToStop = eventTapRunLoop
+            tabletEventTap = nil
+            tabletEventTapSource = nil
+            pointerEventTap = nil
+            pointerEventTapSource = nil
             eventTapRunLoop = nil
+            activeTabletTapMask = 0
+            activePointerTapMask = 0
+            tapState.isPointerTapEnabled = false
             tapState.cursorMovedByTouchToExternal = false
             tapState.lastMainDisplayPosition = nil
         }
 
-        if let tap = tapToClose {
+        if let tap = tTapToClose {
+            CGEvent.tapEnable(tap: tap, enable: false)
+            CFMachPortInvalidate(tap)
+        }
+        if let tap = pTapToClose {
             CGEvent.tapEnable(tap: tap, enable: false)
             CFMachPortInvalidate(tap)
         }
@@ -1036,23 +1185,65 @@ public final class HIDTouchDriver {
         }
 
         eventTapDoneSemaphore = nil
-        eventTapRunLoopSource = nil
         eventTapThread = nil
-        eventTap = nil
-        activeEventTapMask = 0
         cursorMovedByTouchToExternal = false
         lastMainDisplayPosition = nil
     }
 
-    private func handleGlobalMouseEvent(
+    private func handlePassiveTabletEvent(
         proxy: CGEventTapProxy,
         type: CGEventType,
         event: CGEvent
     ) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let tap = eventTap {
-                CGEvent.tapEnable(tap: tap, enable: true)
+            let tTap = withTapLock { tabletEventTap }
+            if let tTap {
+                CGEvent.tapEnable(tap: tTap, enable: true)
             }
+            DispatchQueue.main.async { [weak self] in
+                self?.recheckPermissions()
+            }
+            return Unmanaged.passUnretained(event)
+        }
+
+        if event.getIntegerValueField(.eventSourceUserData) == MouseEmitter.syntheticEventUserData {
+            return Unmanaged.passUnretained(event)
+        }
+
+        let now = ProcessInfo.processInfo.systemUptime
+        let vid = Int(event.getIntegerValueField(.tabletProximityEventVendorID))
+        let shouldSuppress = withTapLock { () -> Bool in
+            guard tapState.stylusEnabled else { return false }
+            let recentlyActive = tapState.isStylusInRange || (now - tapState.lastStylusPacketTime) < 0.30
+            if vid == 0 || HID.Hardware.wacomVendorIDs.contains(vid) || recentlyActive {
+                tapState.lastStylusPacketTime = now
+                return true
+            }
+            return false
+        }
+
+        if shouldSuppress {
+            // Arm pointer tap immediately so any trailing AppleUserHIDEventDriver mouse packets are suppressed too.
+            refreshPointerTapEnablement(now: now)
+            DispatchQueue.main.async { [weak self] in
+                self?.scheduleStylusTapCooldownCheck()
+            }
+            return nil
+        }
+
+        return Unmanaged.passUnretained(event)
+    }
+
+    private func handleOnDemandPointerEvent(
+        proxy: CGEventTapProxy,
+        type: CGEventType,
+        event: CGEvent
+    ) -> Unmanaged<CGEvent>? {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            withTapLock {
+                tapState.isPointerTapEnabled = false
+            }
+            refreshPointerTapEnablement()
             DispatchQueue.main.async { [weak self] in
                 self?.recheckPermissions()
             }
@@ -1066,20 +1257,30 @@ public final class HIDTouchDriver {
 
         let snapshot: GlobalTapState = withTapLock { tapState }
         let now = ProcessInfo.processInfo.systemUptime
+        let timeSinceStylus = now - snapshot.lastStylusPacketTime
+
+        // Self-disarm immediately if neither Smart Pencil suppression nor cursor auto-return is active.
+        if !Self.shouldEnablePointerTap(
+            stylusEnabled: snapshot.stylusEnabled,
+            returnCursorToMainDisplay: snapshot.returnCursorToMainDisplay,
+            isStylusInRange: snapshot.isStylusInRange,
+            timeSinceLastStylusPacket: timeSinceStylus,
+            cursorMovedByTouchToExternal: snapshot.cursorMovedByTouchToExternal
+        ) {
+            refreshPointerTapEnablement(now: now)
+            return Unmanaged.passUnretained(event)
+        }
+
         let stylusRecentlyActive = snapshot.stylusEnabled && (
-            snapshot.isStylusInRange || (now - snapshot.lastStylusPacketTime) < 0.25
+            snapshot.isStylusInRange || (timeSinceStylus >= 0 && timeSinceStylus < 0.30)
         )
         let mouseSubtype = event.getIntegerValueField(.mouseEventSubtype)
-        let isNativeTabletEvent =
-            type == .tabletPointer ||
-            type == .tabletProximity ||
-            mouseSubtype == 1 ||
-            mouseSubtype == 2
+        let isNativeTabletMouse = (mouseSubtype == 1 || mouseSubtype == 2)
 
         // Suppress macOS's built-in AppleUserHIDEventDriver events from the M14t Wacom digitizer,
         // which otherwise jump the cursor to the Main Display (0,0) and fight our M14t mapping.
-        if snapshot.stylusEnabled && (isNativeTabletEvent || (stylusRecentlyActive && type != .scrollWheel)) {
-            if isNativeTabletEvent {
+        if snapshot.stylusEnabled && (isNativeTabletMouse || (stylusRecentlyActive && type != .scrollWheel)) {
+            if isNativeTabletMouse {
                 let vid = Int(event.getIntegerValueField(.tabletProximityEventVendorID))
                 if vid == 0 || HID.Hardware.wacomVendorIDs.contains(vid) || stylusRecentlyActive {
                     return nil
@@ -1125,6 +1326,9 @@ public final class HIDTouchDriver {
         guard shouldWarp else {
             return Unmanaged.passUnretained(event)
         }
+
+        // Disarm pointer tap immediately now that cursor auto-return has fired!
+        refreshPointerTapEnablement(now: now)
 
         DispatchQueue.main.async { [weak self] in
             self?.cursorMovedByTouchToExternal = false
@@ -1175,6 +1379,7 @@ public final class HIDTouchDriver {
             }
             cursorMovedByTouchToExternal = true
             lastMainDisplayPosition = savedPos
+            refreshPointerTapEnablement()
         }
     }
 
@@ -1202,6 +1407,7 @@ public final class HIDTouchDriver {
 
     private func log(_ message: String) {
         if let onLog {
+            guard config.debugMode else { return }
             onLog(message)
         } else {
             print(message)

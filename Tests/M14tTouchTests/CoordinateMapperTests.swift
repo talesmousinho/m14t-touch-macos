@@ -1193,6 +1193,111 @@ final class DriverRestartRequirementTests: XCTestCase {
 
         let idleDriver = HIDTouchDriver(config: TouchConfig(promptForAccessibility: false))
         XCTAssertFalse(idleDriver.isHoldWatchdogActive)
+        XCTAssertFalse(idleDriver.isPointerTapCurrentlyEnabled)
+    }
+
+    func testOnDemandPointerTapAndMotionLogGating() {
+        let tabletMask = HIDTouchDriver.passiveTabletTapEventMask(stylusEnabled: true)
+        XCTAssertNotEqual(tabletMask & (1 << CGEventType.tabletProximity.rawValue), 0)
+        XCTAssertNotEqual(tabletMask & (1 << CGEventType.tabletPointer.rawValue), 0)
+        XCTAssertEqual(tabletMask & (1 << CGEventType.mouseMoved.rawValue), 0)
+        XCTAssertEqual(tabletMask & (1 << CGEventType.scrollWheel.rawValue), 0)
+        XCTAssertEqual(HIDTouchDriver.passiveTabletTapEventMask(stylusEnabled: false), 0)
+
+        let pointerMask = HIDTouchDriver.onDemandPointerTapEventMask(
+            stylusEnabled: true,
+            returnCursorToMainDisplay: true
+        )
+        XCTAssertNotEqual(pointerMask & (1 << CGEventType.mouseMoved.rawValue), 0)
+        XCTAssertNotEqual(pointerMask & (1 << CGEventType.scrollWheel.rawValue), 0)
+        XCTAssertEqual(pointerMask & (1 << CGEventType.tabletProximity.rawValue), 0)
+
+        // Normal Mac mouse/trackpad usage: pointer tap MUST stay disabled (0% CPU at 1000Hz mouse rate)
+        XCTAssertFalse(
+            HIDTouchDriver.shouldEnablePointerTap(
+                stylusEnabled: true,
+                returnCursorToMainDisplay: true,
+                isStylusInRange: false,
+                timeSinceLastStylusPacket: 5.0,
+                cursorMovedByTouchToExternal: false
+            )
+        )
+
+        // Armed after finger/stylus touches external M14t display
+        XCTAssertTrue(
+            HIDTouchDriver.shouldEnablePointerTap(
+                stylusEnabled: true,
+                returnCursorToMainDisplay: true,
+                isStylusInRange: false,
+                timeSinceLastStylusPacket: 5.0,
+                cursorMovedByTouchToExternal: true
+            )
+        )
+
+        // Armed while Smart Pencil is hovering/writing or within 300ms post-proximity window
+        XCTAssertTrue(
+            HIDTouchDriver.shouldEnablePointerTap(
+                stylusEnabled: true,
+                returnCursorToMainDisplay: false,
+                isStylusInRange: true,
+                timeSinceLastStylusPacket: 0.01,
+                cursorMovedByTouchToExternal: false
+            )
+        )
+        XCTAssertTrue(
+            HIDTouchDriver.shouldEnablePointerTap(
+                stylusEnabled: true,
+                returnCursorToMainDisplay: false,
+                isStylusInRange: false,
+                timeSinceLastStylusPacket: 0.15,
+                cursorMovedByTouchToExternal: false
+            )
+        )
+        XCTAssertFalse(
+            HIDTouchDriver.shouldEnablePointerTap(
+                stylusEnabled: true,
+                returnCursorToMainDisplay: false,
+                isStylusInRange: false,
+                timeSinceLastStylusPacket: 0.35,
+                cursorMovedByTouchToExternal: false
+            )
+        )
+
+        // Per-frame gesture/stylus logs must be suppressed unless debugMode is enabled
+        XCTAssertFalse(
+            HIDTouchDriver.shouldLogGestureActions(
+                [.scroll(at: .zero, deltaX: 1, deltaY: 2, phase: .changed)],
+                debugMode: false
+            )
+        )
+        XCTAssertFalse(
+            HIDTouchDriver.shouldLogGestureActions(
+                [.stylusDragged(to: .zero, pressure: 0.8, tiltX: 0, tiltY: 0, pointerType: .pen)],
+                debugMode: false
+            )
+        )
+        XCTAssertTrue(
+            HIDTouchDriver.shouldLogGestureActions(
+                [.scroll(at: .zero, deltaX: 1, deltaY: 2, phase: .changed)],
+                debugMode: true
+            )
+        )
+        XCTAssertFalse(
+            HIDTouchDriver.shouldLogGestureActions([], debugMode: true)
+        )
+
+        // Disk logging callback (onLog) must emit 0 lines when debugMode is false
+        var loggedWhenDebugOff: [String] = []
+        let silentDriver = HIDTouchDriver(config: TouchConfig(debugMode: false, promptForAccessibility: false))
+        silentDriver.onLog = { loggedWhenDebugOff.append($0) }
+        silentDriver.setAutoCalibrate(true)
+        XCTAssertTrue(loggedWhenDebugOff.isEmpty, "onLog must not write to disk when debugMode is false")
+
+        var loggedWhenDebugOn: [String] = []
+        let debugDriver = HIDTouchDriver(config: TouchConfig(debugMode: true, promptForAccessibility: false))
+        debugDriver.onLog = { loggedWhenDebugOn.append($0) }
+        debugDriver.setAutoCalibrate(true)
+        XCTAssertFalse(loggedWhenDebugOn.isEmpty, "onLog must capture diagnostics when debugMode is true")
     }
 }
 
