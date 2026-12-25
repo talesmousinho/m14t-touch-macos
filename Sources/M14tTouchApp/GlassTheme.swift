@@ -539,7 +539,15 @@ public struct SpinningRefreshIcon: View {
     public let size: CGFloat
     public let isRefreshing: Bool
 
-    @State private var fallbackAngle: Double = 0
+    // Plain `State` storage instead of the `@State` attribute: with the macOS 27 SDK
+    // `@State` is a SwiftUI macro whose plugin ships only with Xcode, so the attribute
+    // form fails to build with Command Line Tools alone.
+    private let fallbackAngleState = State(initialValue: 0.0)
+
+    private var fallbackAngle: Double {
+        get { fallbackAngleState.wrappedValue }
+        nonmutating set { fallbackAngleState.wrappedValue = newValue }
+    }
 
     public init(systemName: String = "arrow.clockwise", size: CGFloat = 13, isRefreshing: Bool) {
         self.systemName = systemName
