@@ -101,6 +101,7 @@ public enum DisplayResolutionPreset: String, Codable, CaseIterable, Equatable, S
 public struct TouchConfig: Codable, Equatable, Sendable {
 
     public var displayIndex: Int
+    public var displayUUID: String?
     public var autoDetectM14tDisplay: Bool
     public var displayResolutionPreset: DisplayResolutionPreset
     public var invertX: Bool
@@ -140,6 +141,7 @@ public struct TouchConfig: Codable, Equatable, Sendable {
 
     public init(
         displayIndex: Int = 1,
+        displayUUID: String? = nil,
         autoDetectM14tDisplay: Bool = true,
         displayResolutionPreset: DisplayResolutionPreset = .systemDefault,
         invertX: Bool = false,
@@ -170,6 +172,7 @@ public struct TouchConfig: Codable, Equatable, Sendable {
         manualYMax: Double? = nil
     ) {
         self.displayIndex = displayIndex
+        self.displayUUID = displayUUID
         self.autoDetectM14tDisplay = autoDetectM14tDisplay
         self.displayResolutionPreset = displayResolutionPreset
         self.invertX = invertX
@@ -203,6 +206,7 @@ public struct TouchConfig: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         displayIndex = try c.decodeIfPresent(Int.self, forKey: .displayIndex) ?? 1
+        displayUUID = try c.decodeIfPresent(String.self, forKey: .displayUUID)
         autoDetectM14tDisplay = try c.decodeIfPresent(Bool.self, forKey: .autoDetectM14tDisplay) ?? true
         displayResolutionPreset = try c.decodeIfPresent(DisplayResolutionPreset.self, forKey: .displayResolutionPreset) ?? .systemDefault
         invertX = try c.decodeIfPresent(Bool.self, forKey: .invertX) ?? false
@@ -241,6 +245,7 @@ public struct TouchConfig: Codable, Equatable, Sendable {
     /// excluding transient one-shot CLI flags like `promptForAccessibility` and `autoCalibrate`.
     public func requiresRestart(comparedTo other: TouchConfig) -> Bool {
         displayIndex != other.displayIndex ||
+        displayUUID != other.displayUUID ||
         autoDetectM14tDisplay != other.autoDetectM14tDisplay ||
         displayResolutionPreset != other.displayResolutionPreset ||
         invertX != other.invertX ||

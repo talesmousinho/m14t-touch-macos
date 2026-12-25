@@ -1,4 +1,5 @@
 import AppKit
+import ColorSync
 import CoreGraphics
 import Foundation
 
@@ -6,6 +7,7 @@ import Foundation
 public struct DisplayInfo: Equatable, Sendable {
     public let index: Int
     public let id: CGDirectDisplayID
+    public let uuid: String
     public let name: String
     public let bounds: CGRect
     public let pixelWidth: Int
@@ -24,6 +26,7 @@ public struct DisplayInfo: Equatable, Sendable {
     public init(
         index: Int,
         id: CGDirectDisplayID,
+        uuid: String = "",
         name: String = "",
         bounds: CGRect,
         pixelWidth: Int = 0,
@@ -37,6 +40,7 @@ public struct DisplayInfo: Equatable, Sendable {
     ) {
         self.index = index
         self.id = id
+        self.uuid = uuid
         self.name = name
         self.bounds = bounds
         self.pixelWidth = pixelWidth > 0 ? pixelWidth : Int(bounds.width.rounded())
@@ -102,10 +106,17 @@ public enum DisplayResolver {
             let matchesEDID = (vendor == HID.Hardware.lenovoDisplayVendorID && model == HID.Hardware.m14tDisplayModelID)
             let matchesName = name.localizedCaseInsensitiveContains("M14t")
                 || name.localizedCaseInsensitiveContains("ThinkVision")
+            let uuid: String
+            if let cfUUID = CGDisplayCreateUUIDFromDisplayID(id) {
+                uuid = CFUUIDCreateString(nil, cfUUID.takeRetainedValue()) as String
+            } else {
+                uuid = ""
+            }
 
             return DisplayInfo(
                 index: i,
                 id: id,
+                uuid: uuid,
                 name: name,
                 bounds: bounds,
                 pixelWidth: pxW,
@@ -120,29 +131,37 @@ public enum DisplayResolver {
         }
     }
 
-    /// Resolve the best target display for the M14t touch panel.
+    /// Resolve the target display without falling back to an unrelated screen.
     ///
-    /// - Priority 1: Any connected display whose EDID or localized name matches the Lenovo ThinkVision M14t.
-    /// - Priority 2: The requested `index` if valid.
-    /// - Priority 3: Any non-built-in external display.
-    /// - Priority 4: Main display (`index 0`) as a last resort.
-    public static func resolve(forIndex index: Int, preferAutoDetectM14t: Bool = true) -> DisplayInfo? {
-        let displays = all()
-        guard !displays.isEmpty else { return nil }
+    /// - Priority 1: Explicit or pinned `uuid` (when provided). If missing, returns `nil`
+    ///   so touch pauses instead of jumping to another monitor.
+    /// - Priority 2: Connected display matching Lenovo ThinkVision M14t EDID/name (when `preferAutoDetectM14t`).
+    /// - Priority 3: Requested `index` if in bounds.
+    /// - Otherwise returns `nil` (never falls back to the main display).
+    public static func resolve(
+        forIndex index: Int,
+        uuid: String? = nil,
+        preferAutoDetectM14t: Bool = true,
+        displays: [DisplayInfo]? = nil
+    ) -> DisplayInfo? {
+        let activeDisplays = displays ?? all()
+        guard !activeDisplays.isEmpty else { return nil }
 
-        if preferAutoDetectM14t, let m14t = displays.first(where: { $0.isM14t }) {
+        if let uuid, !uuid.isEmpty {
+            return activeDisplays.first(where: {
+                !$0.uuid.isEmpty && $0.uuid.caseInsensitiveCompare(uuid) == .orderedSame
+            })
+        }
+
+        if preferAutoDetectM14t, let m14t = activeDisplays.first(where: { $0.isM14t }) {
             return m14t
         }
 
-        if index >= 0, index < displays.count {
-            return displays[index]
+        if index >= 0, index < activeDisplays.count {
+            return activeDisplays[index]
         }
 
-        if let external = displays.first(where: { !$0.isMain }) {
-            return external
-        }
-
-        return displays[0]
+        return nil
     }
 
     /// Backward-compatible bounds resolver.

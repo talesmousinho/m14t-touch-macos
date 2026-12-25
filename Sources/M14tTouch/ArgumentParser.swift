@@ -55,6 +55,12 @@ public enum ArgumentParser {
                 }
                 config.displayIndex = idx
 
+            case "--display-uuid":
+                guard let raw = iterator.next(), let uuid = UUID(uuidString: raw) else {
+                    return .error("--display-uuid requires a valid UUID from --list")
+                }
+                config.displayUUID = uuid.uuidString
+
             case "--no-auto-display":      config.autoDetectM14tDisplay = false
             case "--invert-x":             config.invertX = true
             case "--invert-y":             config.invertY = true
@@ -114,6 +120,7 @@ public enum ArgumentParser {
 
     DISPLAY & RESOLUTION OPTIONS:
       --display N               Fallback display index if M14t EDID is not found (default: 1)
+      --display-uuid UUID       Pin touch to a specific display UUID from --list (overrides --display)
       --no-auto-display         Disable automatic M14t EDID/name detection and force --display N
       --resolution PRESET       Apply M14t display mode on startup:
                                   1920x1080-75hz-hidpi (2x Retina 4K @ 75Hz — Recommended, ultra smooth)

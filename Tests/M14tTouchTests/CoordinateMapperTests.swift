@@ -1299,5 +1299,114 @@ final class DriverRestartRequirementTests: XCTestCase {
         debugDriver.setAutoCalibrate(true)
         XCTAssertFalse(loggedWhenDebugOn.isEmpty, "onLog must capture diagnostics when debugMode is true")
     }
+
+    func testDisplayResolverUUIDPinningAndNoMainDisplayFallback() {
+        let touchUUID = "11111111-1111-4111-8111-111111111111"
+        let mainUUID = "22222222-2222-4222-8222-222222222222"
+
+        let mainDisplay = DisplayInfo(
+            index: 0,
+            id: 1,
+            uuid: mainUUID,
+            name: "Built-in Display",
+            bounds: CGRect(x: 0, y: 0, width: 1512, height: 982),
+            isMain: true
+        )
+        let m14tDisplay = DisplayInfo(
+            index: 1,
+            id: 2,
+            uuid: touchUUID,
+            name: "ThinkVision M14t",
+            bounds: CGRect(x: 1512, y: 0, width: 1920, height: 1080),
+            isMain: false,
+            isM14t: true
+        )
+
+        // 1. Initial resolution finds M14t
+        let initial = DisplayResolver.resolve(
+            forIndex: 1,
+            uuid: nil,
+            preferAutoDetectM14t: true,
+            displays: [mainDisplay, m14tDisplay]
+        )
+        XCTAssertEqual(initial?.uuid, touchUUID)
+
+        // 2. Rearranging / swapping main display + changing CGDirectDisplayID still tracks pinned UUID
+        let movedM14t = DisplayInfo(
+            index: 0,
+            id: 99,
+            uuid: touchUUID,
+            name: "External Display",
+            bounds: CGRect(x: -1600, y: -900, width: 1600, height: 900),
+            isMain: true,
+            isM14t: false
+        )
+        let movedMain = DisplayInfo(
+            index: 1,
+            id: 1,
+            uuid: mainUUID,
+            name: "Built-in Display",
+            bounds: CGRect(x: 0, y: 0, width: 1512, height: 982),
+            isMain: false
+        )
+        let tracked = DisplayResolver.resolve(
+            forIndex: 1,
+            uuid: touchUUID,
+            preferAutoDetectM14t: false,
+            displays: [movedM14t, movedMain]
+        )
+        XCTAssertEqual(tracked, movedM14t)
+
+        // 3. Disconnected target UUID returns nil instead of falling back to main display
+        let disconnected = DisplayResolver.resolve(
+            forIndex: 1,
+            uuid: touchUUID,
+            preferAutoDetectM14t: false,
+            displays: [mainDisplay]
+        )
+        XCTAssertNil(disconnected)
+
+        // 4. Out-of-range index returns nil instead of falling back to main display
+        let outOfRange = DisplayResolver.resolve(
+            forIndex: 1,
+            uuid: nil,
+            preferAutoDetectM14t: true,
+            displays: [mainDisplay]
+        )
+        XCTAssertNil(outOfRange)
+    }
+
+    func testDisplayUUIDArgumentParsingAndConfigRestartDetection() {
+        let uuid = "11111111-1111-4111-8111-111111111111"
+        if case let .run(config) = ArgumentParser.parse(["--display-uuid", uuid.lowercased()]) {
+            XCTAssertEqual(config.displayUUID, uuid)
+        } else {
+            XCTFail("Expected valid --display-uuid to parse")
+        }
+
+        if case .error = ArgumentParser.parse(["--display-uuid", "not-a-uuid"]) {
+            // Expected
+        } else {
+            XCTFail("Expected invalid --display-uuid to return error")
+        }
+
+        let base = TouchConfig()
+        var withUUID = base
+        withUUID.displayUUID = uuid
+        XCTAssertTrue(withUUID.requiresRestart(comparedTo: base))
+    }
+
+    func testGestureEngineResetReleasesHeldDragAndScrollIdempotently() {
+        let engine = GestureEngine(config: TouchConfig(oneFingerMode: .selectAndDrag))
+        let start = CGPoint(x: 200, y: 300)
+        let moved = CGPoint(x: 260, y: 300)
+
+        _ = engine.processFrame(contacts: [MappedContact(id: 1, point: start)], timestamp: 1.0)
+        _ = engine.processFrame(contacts: [MappedContact(id: 1, point: moved)], timestamp: 1.05)
+
+        let release = engine.reset()
+        XCTAssertEqual(release, [.leftMouseUp(at: moved, clickCount: 1)])
+        XCTAssertTrue(engine.reset().isEmpty, "reset() must be idempotent")
+    }
 }
 

@@ -24,6 +24,7 @@ public final class HIDTouchDriver {
     private struct FingerSlotState {
         var slotID: Int
         var tipSwitch: Bool = false
+        var isConfident: Bool = true
         var rawX: Double = 0
         var rawY: Double = 0
         var hasX: Bool = false
@@ -68,6 +69,8 @@ public final class HIDTouchDriver {
     private var mapper: CoordinateMapper
     private var displayObserver: DisplayReconfigurationObserver?
     private var currentDisplay: DisplayInfo?
+    private var pinnedDisplayUUID: String?
+    private var hasLoggedDisplayPaused = false
     private var observed = ObservedRange()
 
     // Cursor Auto-Return & Global Event Tap state (shared safely with dedicated interactive tap thread)
@@ -121,6 +124,7 @@ public final class HIDTouchDriver {
 
     public init(config: TouchConfig) {
         self.config = config
+        self.pinnedDisplayUUID = config.displayUUID
         self.gestureEngine = GestureEngine(config: config)
         self.mapper = CoordinateMapper(
             calibration: .m14tFactory,
@@ -209,6 +213,7 @@ public final class HIDTouchDriver {
     }
 
     public func stop() {
+        cancelActiveGestures()
         tearDownCursorAutoReturnTap()
         stopHoldWatchdog()
         stopPermissionMonitor()
@@ -220,13 +225,23 @@ public final class HIDTouchDriver {
             IOHIDManagerClose(manager, IOOptionBits(kIOHIDOptionsTypeNone))
             self.manager = nil
         }
-        pendingRawStylusSample = nil
         hasReceivedRawStylusReport = false
         isHidOpen = false
         isRunning = false
-        isTouchActive = false
-        previousActiveFingerCount = 0
         fingerSlots.removeAll()
+        syncTapState()
+    }
+
+    private func cancelActiveGestures() {
+        pendingRawStylusSample = nil
+        stylusState.dirty = false
+        clearActiveFingerSlots()
+        let releaseActions = gestureEngine.reset()
+        if !releaseActions.isEmpty {
+            emitter.execute(releaseActions)
+        }
+        isTouchActive = false
+        stopHoldWatchdog()
         syncTapState()
     }
 
@@ -374,48 +389,88 @@ public final class HIDTouchDriver {
     // MARK: - Display Resolution & Hotplug
 
     public func refreshTargetDisplay(logUpdate: Bool) {
-        guard var resolved = DisplayResolver.resolve(
-            forIndex: config.displayIndex,
-            preferAutoDetectM14t: config.autoDetectM14tDisplay
-        ) else {
+        let displays = DisplayResolver.all()
+        let explicitUUID = config.displayUUID
+        let resolved: DisplayInfo?
+        if let explicitUUID, !explicitUUID.isEmpty {
+            resolved = DisplayResolver.resolve(
+                forIndex: config.displayIndex,
+                uuid: explicitUUID,
+                preferAutoDetectM14t: false,
+                displays: displays
+            )
+        } else if config.autoDetectM14tDisplay, let m14t = displays.first(where: { $0.isM14t }) {
+            resolved = m14t
+        } else {
+            resolved = DisplayResolver.resolve(
+                forIndex: config.displayIndex,
+                uuid: pinnedDisplayUUID,
+                preferAutoDetectM14t: false,
+                displays: displays
+            )
+        }
+
+        let mainBounds = CGDisplayBounds(CGMainDisplayID())
+        withTapLock {
+            tapState.mainDisplayBounds = mainBounds
+        }
+
+        guard var target = resolved else {
+            let hadDisplay = (currentDisplay != nil)
+            if hadDisplay {
+                cancelActiveGestures()
+            }
+            currentDisplay = nil
+            mapper.displayBounds = .zero
+            if logUpdate && (hadDisplay || !hasLoggedDisplayPaused) {
+                hasLoggedDisplayPaused = true
+                let identity = pinnedDisplayUUID ?? "index \(config.displayIndex)"
+                log("⏸️  Target display (\(identity)) disconnected or unavailable; touch input paused")
+            }
             return
+        }
+
+        hasLoggedDisplayPaused = false
+        if pinnedDisplayUUID == nil && !target.uuid.isEmpty {
+            pinnedDisplayUUID = target.uuid
         }
 
         if !hasAppliedResolutionPreset, config.displayResolutionPreset != .systemDefault {
             hasAppliedResolutionPreset = true
-            switch DisplayResolver.applyResolutionPreset(config.displayResolutionPreset, to: resolved.id) {
+            switch DisplayResolver.applyResolutionPreset(config.displayResolutionPreset, to: target.id) {
             case .success(let msg):
                 if logUpdate { log("📐 \(msg)") }
                 if let updated = DisplayResolver.resolve(
                     forIndex: config.displayIndex,
+                    uuid: pinnedDisplayUUID,
                     preferAutoDetectM14t: config.autoDetectM14tDisplay
                 ) {
-                    resolved = updated
+                    target = updated
                 }
             case .failure(let err):
                 if logUpdate { log("⚠️  Display resolution switch failed: \(err.localizedDescription)") }
             }
         }
 
-        let changed = (currentDisplay != resolved)
-        currentDisplay = resolved
-        mapper.displayBounds = resolved.bounds
-        mapper.rotationDegrees = resolved.rotationDegrees
-        let mainBounds = CGDisplayBounds(CGMainDisplayID())
-        withTapLock {
-            tapState.mainDisplayBounds = mainBounds
+        let changed = (currentDisplay != target)
+        if changed && currentDisplay != nil {
+            // Release any held click/drag/scroll in the previous coordinate space before remapping.
+            cancelActiveGestures()
         }
+        currentDisplay = target
+        mapper.displayBounds = target.bounds
+        mapper.rotationDegrees = target.rotationDegrees
 
         if logUpdate && changed {
-            let tag = resolved.isM14t ? "M14t auto-detected" : (resolved.isMain ? "main fallback" : "external")
-            let dpiTag = resolved.isHiDPI
-                ? "2x HiDPI (\(resolved.pixelWidth)×\(resolved.pixelHeight) px)"
-                : "1x (\(resolved.pixelWidth)×\(resolved.pixelHeight) px)"
+            let tag = target.isM14t ? "M14t auto-detected" : (target.isMain ? "main" : "external")
+            let dpiTag = target.isHiDPI
+                ? "2x HiDPI (\(target.pixelWidth)×\(target.pixelHeight) px)"
+                : "1x (\(target.pixelWidth)×\(target.pixelHeight) px)"
             log(
-                "🖥️  Target display [\(resolved.index)] \"\(resolved.name)\" (\(tag)): " +
-                "\(Int(resolved.bounds.width))×\(Int(resolved.bounds.height)) [\(dpiTag)] " +
-                "@ (\(Int(resolved.bounds.minX)),\(Int(resolved.bounds.minY))) " +
-                "rot=\(resolved.rotationDegrees)°"
+                "🖥️  Target display [\(target.index)] \"\(target.name)\" (\(tag)): " +
+                "\(Int(target.bounds.width))×\(Int(target.bounds.height)) [\(dpiTag)] " +
+                "@ (\(Int(target.bounds.minX)),\(Int(target.bounds.minY))) " +
+                "rot=\(target.rotationDegrees)°"
             )
         }
     }
@@ -604,9 +659,15 @@ public final class HIDTouchDriver {
             let touching = (intVal != 0)
             slot.tipSwitch = touching
             if !touching {
+                slot.isConfident = true
                 slot.hasX = false
                 slot.hasY = false
             }
+            fingerSlots[key] = slot
+            scheduleFrameFlush()
+
+        case (HID.Page.digitizer.rawValue, HID.Digitizer.confidence.rawValue):
+            slot.isConfident = (intVal != 0)
             fingerSlots[key] = slot
             scheduleFrameFlush()
 
@@ -710,8 +771,11 @@ public final class HIDTouchDriver {
     private func flushCoalescedFrame() {
         let now = ProcessInfo.processInfo.systemUptime
 
-        if let cur = currentDisplay, cur.isMain && !cur.isM14t {
-            refreshTargetDisplay(logUpdate: true)
+        // Pause touch/stylus emission while the target display is absent so input never redirects to another monitor.
+        guard currentDisplay != nil else {
+            pendingRawStylusSample = nil
+            stylusState.dirty = false
+            return
         }
 
         // 1. Flush Smart Pencil / Active Stylus if active
@@ -773,7 +837,7 @@ public final class HIDTouchDriver {
         var activeMapped: [MappedContact] = []
 
         let sortedSlots = fingerSlots.sorted { $0.key.collectionCookie < $1.key.collectionCookie }
-        for (_, slot) in sortedSlots where slot.tipSwitch && (slot.hasX || slot.hasY || slot.rawX > 0 || slot.rawY > 0) {
+        for (_, slot) in sortedSlots where slot.tipSwitch && slot.isConfident && (slot.hasX || slot.hasY || slot.rawX > 0 || slot.rawY > 0) {
             let screenPt: CGPoint
             if useCustomCalibration && abs(slot.maxX - HID.Hardware.touchMaxX) < 100 {
                 screenPt = mapper.map(rawX: slot.rawX, rawY: slot.rawY)
@@ -840,6 +904,7 @@ public final class HIDTouchDriver {
     private func clearActiveFingerSlots() {
         for key in fingerSlots.keys {
             fingerSlots[key]?.tipSwitch = false
+            fingerSlots[key]?.isConfident = true
             fingerSlots[key]?.hasX = false
             fingerSlots[key]?.hasY = false
         }
@@ -895,8 +960,10 @@ public final class HIDTouchDriver {
             hasAppliedResolutionPreset = false
         }
         if oldConfig.displayIndex != newConfig.displayIndex ||
+            oldConfig.displayUUID != newConfig.displayUUID ||
             oldConfig.autoDetectM14tDisplay != newConfig.autoDetectM14tDisplay ||
             oldConfig.displayResolutionPreset != newConfig.displayResolutionPreset {
+            pinnedDisplayUUID = newConfig.displayUUID
             refreshTargetDisplay(logUpdate: true)
         }
 

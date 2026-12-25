@@ -38,7 +38,8 @@ func printDisplays() {
             ? "2x HiDPI (\(d.pixelWidth)×\(d.pixelHeight) px)"
             : "1x (\(d.pixelWidth)×\(d.pixelHeight) px)"
         let suffix = tags.isEmpty ? "" : "  ← " + tags.joined(separator: ", ")
-        print("   [\(d.index)]  \"\(d.name)\"  \(Int(d.bounds.width)) × \(Int(d.bounds.height)) [\(dpiTag)]  @ (\(Int(d.bounds.minX)),\(Int(d.bounds.minY)))  rot=\(d.rotationDegrees)°\(suffix)")
+        let uuidTag = d.uuid.isEmpty ? "" : "  [\(d.uuid)]"
+        print("   [\(d.index)]  \"\(d.name)\"  \(Int(d.bounds.width)) × \(Int(d.bounds.height)) [\(dpiTag)]  @ (\(Int(d.bounds.minX)),\(Int(d.bounds.minY)))  rot=\(d.rotationDegrees)°\(uuidTag)\(suffix)")
     }
     fflush(stdout)
 }
@@ -171,4 +172,5 @@ case .run(let config):
     driver.start()
 
     RunLoop.main.run()
+    driver.stop()
 }
